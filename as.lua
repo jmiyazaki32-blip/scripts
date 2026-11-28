@@ -1,11 +1,9 @@
 -- ============================================================
---  Hover + AutoAttack + Toy/NPC мониторинг
---  ПРИ ПАДЕНИИ TOY ИЛИ NPC:
---    1. Ресет персонажа (Health = 0)
---    2. Телепорт в Animal Simulator (PlaceId: 5712833750)
---    3. Пешком идёт к точке (-141, 644, 456)
---    4. Нажимает кнопку Start в DungeonPartyGui
---    5. Перезапускает весь скрипт
+--  Универсальный скрипт с определением игры:
+--   • ANIMAL SIMULATOR (5712833750) → ходьба к точке + клик Start
+--   • ДАНЖ (любая другая игра)     → hover + auto-attack + Toy/NPC мониторинг
+--  При падении Toy/NPC в данже: reset → телепорт в Animal Sim → там
+--  скрипт автоматически перезагружается через queue_on_teleport.
 -- ============================================================
 
 local Players     = game:GetService("Players")
@@ -14,12 +12,37 @@ local UIS         = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
 local Teleport    = game:GetService("TeleportService")
 
+-- ============================================================
+--  ЖДЁМ LocalPlayer (важно после queue_on_teleport)
+-- ============================================================
 local player = Players.LocalPlayer
+if not player then
+    print("[Init] LocalPlayer не готов — жду...")
+    local t0 = tick()
+    while not Players.LocalPlayer and (tick() - t0) < 30 do
+        task.wait(0.1)
+    end
+    player = Players.LocalPlayer
+    if not player then
+        error("[Init] LocalPlayer не появился за 30с. Перезапусти скрипт.")
+    end
+    print("[Init] LocalPlayer появился:", player.Name)
+end
 
--- === НАСТРОЙКИ ===
+-- === ОПРЕДЕЛЕНИЕ ИГРЫ ===
+local ANIMAL_SIM_PLACE_ID = 5712833750
+local IS_ANIMAL_SIM = (game.PlaceId == ANIMAL_SIM_PLACE_ID)
+
+print(("[Init] PlaceId=%d | режим: %s")
+    :format(game.PlaceId, IS_ANIMAL_SIM and "ANIMAL_SIM" or "DUNGEON"))
+
+-- === ССЫЛКА НА СЕБЯ ===
 local LOADER_URL  = "https://raw.githubusercontent.com/jmiyazaki32-blip/scripts/refs/heads/main/as.lua"
+local LOADER_CODE = ""
 
+-- === НАСТРОЙКИ ДАНЖА ===
 local HEIGHT_ABOVE   = 7
+local RESELECT_DELAY = 0.2
 local CLICK_RATE     = 0.1
 local CLICK_ENABLED  = true
 
@@ -36,13 +59,13 @@ local FIREBALL_ENABLED     = true
 local FIREBALL_NAME        = "Fireball"
 local FIREBALL_EQUIP_RETRY = 0.2
 
-local TOY_MONITOR_ENABLED = true
-local TOY_PLAYER_NAME     = "1thAprilJoke"
-local TOY_STRING          = "Toy"
-local TOY_CHECK_DELAY     = 0.5
-local TOY_RECHECK_DELAY   = 0.15
-local TOY_GONE_DELAY      = 2.0
-local TOY_LABEL_NIL_GRACE = 5.0
+local TOY_MONITOR_ENABLED   = true
+local TOY_PLAYER_NAME       = "1thAprilJoke"
+local TOY_STRING            = "Toy"
+local TOY_CHECK_DELAY       = 0.5
+local TOY_RECHECK_DELAY     = 0.15
+local TOY_GONE_DELAY        = 2.0
+local TOY_LABEL_NIL_GRACE   = 5.0
 local REJOIN_RETRY_COOLDOWN = 5.0
 
 local NPC_MONITOR_ENABLED = true
@@ -53,33 +76,174 @@ local NPC_START_GRACE     = 15.0
 local LOAD_TIMEOUT       = 60
 local LOAD_STARTUP_DELAY = 2.0
 
--- === КООРДИНАТЫ ДЛЯ ПОДЗЕМЕЛЬЯ ===
-local DUNGEON_POS = Vector3.new(-141, 644, 456)
-local DUNGEON_WALK_TIMEOUT = 15.0  -- максимум секунд на ходьбу
+-- === НАСТРОЙКИ ANIMAL SIM ===
+local DUNGEON_POS          = Vector3.new(-141, 644, 456)
+local DUNGEON_WALK_TIMEOUT = 20.0
+local ANIMAL_SIM_POST_WAIT = 2.0
 
 -- === STATE ===
 local state = getgenv().HoverTargetState or {}
-state.enabled        = state.enabled or false
-state.target         = state.target or nil
-state.humanoid       = state.humanoid or nil
-state.conns          = state.conns or {}
-state.loopThread     = state.loopThread or nil
-state.clickThread    = state.clickThread or nil
-state.pickupThread   = state.pickupThread or nil
-state.autoThread     = state.autoThread or nil
-state.renderConn     = state.renderConn or nil
-state.atPickup       = state.atPickup or false
+state.enabled        = state.enabled        or false
+state.target         = state.target         or nil
+state.humanoid       = state.humanoid       or nil
+state.conns          = state.conns          or {}
+state.loopThread     = state.loopThread     or nil
+state.clickThread    = state.clickThread    or nil
+state.pickupThread   = state.pickupThread   or nil
+state.autoThread     = state.autoThread     or nil
+state.renderConn     = state.renderConn     or nil
+state.atPickup       = state.atPickup       or false
 state.lastPotionTime = state.lastPotionTime or 0
 state.lastWeaponTime = state.lastWeaponTime or 0
-state.rejoining      = state.rejoining or false
-state.toySeen        = state.toySeen or false
-state.autoClicked    = state.autoClicked or false
+state.rejoining      = state.rejoining      or false
+state.toySeen        = state.toySeen        or false
+state.autoClicked    = state.autoClicked    or false
 getgenv().HoverTargetState = state
 
 local function getNPC() return workspace:FindFirstChild("NPC") end
 
 -- ============================================================
---  ХЕЛПЕРЫ
+--  ОБЩИЕ ХЕЛПЕРЫ
+-- ============================================================
+local function buildLoaderString()
+    if LOADER_URL ~= "" then
+        return string.format('loadstring(game:HttpGet("%s"))()', LOADER_URL)
+    end
+    if LOADER_CODE ~= "" then return LOADER_CODE end
+    return nil
+end
+
+local function setupQueueOnTeleport()
+    local loaderStr = buildLoaderString()
+    if not loaderStr then
+        warn("[Queue] LOADER_URL/LOADER_CODE пуст — автозагрузка недоступна")
+        return false
+    end
+    local queued = false
+    if type(queue_on_teleport) == "function" then
+        pcall(function() queue_on_teleport(loaderStr); queued = true end)
+    end
+    if not queued and syn and type(syn.queue_on_teleport) == "function" then
+        pcall(function() syn.queue_on_teleport(loaderStr); queued = true end)
+    end
+    if not queued and fluxus and type(fluxus.queue_on_teleport) == "function" then
+        pcall(function() fluxus.queue_on_teleport(loaderStr); queued = true end)
+    end
+    if queued then
+        print("[Queue] Автозагрузка поставлена в очередь")
+    else
+        warn("[Queue] queue_on_teleport недоступен")
+    end
+    return queued
+end
+
+local function clickGuiButton(btn)
+    if not btn then return false end
+    local ok = pcall(function()
+        local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+        VirtualUser:Button1Down(pos)
+        task.wait(0.03)
+        VirtualUser:Button1Up(pos)
+    end)
+    if btn:IsA("GuiButton") then
+        if type(firesignal) == "function" then
+            pcall(function() firesignal(btn.MouseButton1Click) end)
+            pcall(function() firesignal(btn.Activated) end)
+        end
+    end
+    if type(getconnections) == "function" then
+        pcall(function()
+            for _, c in ipairs(getconnections(btn.InputBegan)) do c:Fire() end
+        end)
+        pcall(function()
+            for _, c in ipairs(getconnections(btn.MouseButton1Click)) do c:Fire() end
+        end)
+    end
+    return ok
+end
+
+local function clickCenter()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    local c = Vector2.new(vp.X / 2, vp.Y / 2)
+    pcall(function()
+        VirtualUser:Button1Down(c)
+        VirtualUser:Button1Up(c)
+    end)
+end
+
+local function waitForFullLoad()
+    local t0 = tick()
+    print("[Load] Жду загрузки...")
+
+    if not game:IsLoaded() then
+        local done = false
+        task.spawn(function() game.Loaded:Wait(); done = true end)
+        while not done and (tick() - t0) < LOAD_TIMEOUT do task.wait(0.2) end
+    end
+    print("[Load] Игра загружена")
+
+    if not player.Character then
+        print("[Load] Жду персонажа...")
+        player.CharacterAdded:Wait()
+    end
+    if player.Character and not player.Character:FindFirstChild("HumanoidRootPart") then
+        player.Character:WaitForChild("HumanoidRootPart", 30)
+    end
+    print("[Load] Персонаж готов")
+
+    task.wait(LOAD_STARTUP_DELAY)
+    print("[Load] Завершено")
+end
+
+local function walkToPoint(targetPos, timeout)
+    local char = player.Character
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then
+        warn("[Walk] Humanoid не найден")
+        return false
+    end
+
+    print(("[Walk] Иду к %s"):format(tostring(targetPos)))
+    hum:MoveTo(targetPos)
+
+    local t0 = tick()
+    local lastReissue = t0
+    while tick() - t0 < timeout do
+        char = player.Character
+        if not char then break end
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if not root then
+            task.wait(0.2)
+            continue
+        end
+
+        local dist = (root.Position - targetPos).Magnitude
+        if dist < 6 then
+            print(("[Walk] Дошёл (осталось %.1f studs)"):format(dist))
+            pcall(function() hum:MoveTo(root.Position) end)
+            return true
+        end
+
+        if tick() - lastReissue > 2 then
+            lastReissue = tick()
+            pcall(function() hum:MoveTo(targetPos) end)
+        end
+
+        task.wait(0.2)
+    end
+
+    local finalDist = -1
+    pcall(function()
+        finalDist = (player.Character.HumanoidRootPart.Position - targetPos).Magnitude
+    end)
+    warn(("[Walk] Таймаут. Осталось %.1f studs"):format(finalDist))
+    return false
+end
+
+-- ============================================================
+--  ДАНЖ: ХЕЛПЕРЫ
 -- ============================================================
 local function isValidTarget(h)
     if not h or not h.Parent then return false end
@@ -89,36 +253,26 @@ end
 local function findBestHumanoid()
     local npc = getNPC()
     if not npc then return nil end
-    local bestAny, bestAnyHP
+    local best, bestHP
     for _, d in ipairs(npc:GetDescendants()) do
         if d:IsA("Humanoid") and d.Parent and d.Parent:IsDescendantOf(workspace) then
-            local hp = d.Health
-            if not bestAnyHP or hp > bestAnyHP then bestAny, bestAnyHP = d, hp end
+            if not bestHP or d.Health > bestHP then
+                best, bestHP = d, d.Health
+            end
         end
     end
-    return bestAny
+    return best
 end
 
 local function setTarget(h)
     state.humanoid = h
     state.target   = h and h.Parent or nil
     if state.target then
-        print(("[Hover] Новая цель: %s | HP: %s/%s")
+        print(("[Hover] Цель: %s (HP %d/%d)")
             :format(state.target:GetFullName(), h.Health, h.MaxHealth))
     else
         print("[Hover] Цель сброшена")
     end
-end
-
-local function clickCenter()
-    local cam = workspace.CurrentCamera
-    if not cam then return end
-    local vp = cam.ViewportSize
-    local center = Vector2.new(vp.X / 2, vp.Y / 2)
-    pcall(function()
-        VirtualUser:Button1Down(center)
-        VirtualUser:Button1Up(center)
-    end)
 end
 
 local function getPickupHitbox(name)
@@ -129,9 +283,6 @@ local function getPickupHitbox(name)
     return p:FindFirstChild("Hitbox")
 end
 
--- ============================================================
---  FIREBALL
--- ============================================================
 local function findFireballTool()
     local char = player.Character
     if not char then return nil, false end
@@ -151,9 +302,6 @@ local function findFireballTool()
     return nil, false
 end
 
--- ============================================================
---  AUTOATTACK
--- ============================================================
 local function getAutoAttackButton()
     local pg = player:FindFirstChild("PlayerGui")
     if not pg then return nil end
@@ -164,31 +312,13 @@ local function getAutoAttackButton()
     local aa = pg:FindFirstChild("TopbarStandard", true)
     if aa then
         local auto = aa:FindFirstChild("AutoAttack", true)
-        if auto then
-            return auto:FindFirstChild("ClickRegion", true)
-        end
+        if auto then return auto:FindFirstChild("ClickRegion", true) end
     end
     return nil
 end
 
-local function clickGuiButton(btn)
-    local ok = pcall(function()
-        local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
-        VirtualUser:Button1Down(pos)
-        task.wait(0.03)
-        VirtualUser:Button1Up(pos)
-    end)
-    if btn:IsA("GuiButton") then
-        if type(firesignal) == "function" then
-            pcall(function() firesignal(btn.MouseButton1Click) end)
-            pcall(function() firesignal(btn.Activated) end)
-        end
-    end
-    return ok
-end
-
 -- ============================================================
---  ОСНОВНЫЕ ЦИКЛЫ ХОВЕРА
+--  ДАНЖ: ЦИКЛЫ
 -- ============================================================
 local function watchLoop()
     while state.enabled do
@@ -196,10 +326,7 @@ local function watchLoop()
             setTarget(nil)
             while state.enabled and not isValidTarget(state.humanoid) do
                 local h = findBestHumanoid()
-                if isValidTarget(h) then
-                    setTarget(h)
-                    break
-                end
+                if isValidTarget(h) then setTarget(h); break end
                 task.wait(RESELECT_DELAY)
             end
         end
@@ -216,16 +343,16 @@ local function clickLoop()
     end
 end
 
-local function goToPickup(hitbox, offsetY, duration, label)
+local function goToPickup(hitbox, offY, dur, label)
     local char = player.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     if not root or not hitbox then return end
     state.atPickup = true
-    local pos = hitbox.Position + Vector3.new(0, offsetY, 0)
+    local pos = hitbox.Position + Vector3.new(0, offY, 0)
     root.CFrame = CFrame.new(pos)
     root.AssemblyLinearVelocity  = Vector3.zero
     root.AssemblyAngularVelocity = Vector3.zero
-    task.wait(duration)
+    task.wait(dur)
     state.atPickup = false
 end
 
@@ -240,16 +367,16 @@ local function pickupLoop()
                     local hb = getPickupHitbox("Pickup_Weapon")
                     if hb then
                         state.lastWeaponTime = tick()
-                        goToPickup(hb, WEAPON_OFFSET_Y, WEAPON_DURATION, "оружию")
+                        goToPickup(hb, WEAPON_OFFSET_Y, WEAPON_DURATION, "оружие")
                     end
                 end
                 if not state.atPickup and ph.MaxHealth > 0 then
-                    local ratio = ph.Health / ph.MaxHealth
-                    if ratio <= LOW_HP_PERCENT and (tick() - state.lastPotionTime) > POTION_COOLDOWN then
+                    if (ph.Health / ph.MaxHealth) <= LOW_HP_PERCENT
+                       and (tick() - state.lastPotionTime) > POTION_COOLDOWN then
                         local hb = getPickupHitbox("Pickup_Potion")
                         if hb then
                             state.lastPotionTime = tick()
-                            goToPickup(hb, POTION_OFFSET_Y, POTION_DURATION, "зелью")
+                            goToPickup(hb, POTION_OFFSET_Y, POTION_DURATION, "зелье")
                         end
                     end
                 end
@@ -311,17 +438,17 @@ local function onRender()
 end
 
 -- ============================================================
---  СТАРТ / СТОП ХОВЕРА
+--  ДАНЖ: СТАРТ / СТОП
 -- ============================================================
 local function stop()
     if not state.enabled then return end
     state.enabled  = false
     state.atPickup = false
-    if state.renderConn  then state.renderConn:Disconnect();  state.renderConn  = nil end
-    if state.loopThread  then task.cancel(state.loopThread);  state.loopThread  = nil end
-    if state.clickThread then task.cancel(state.clickThread); state.clickThread = nil end
+    if state.renderConn   then state.renderConn:Disconnect();   state.renderConn   = nil end
+    if state.loopThread   then task.cancel(state.loopThread);   state.loopThread   = nil end
+    if state.clickThread  then task.cancel(state.clickThread);  state.clickThread  = nil end
     if state.pickupThread then task.cancel(state.pickupThread); state.pickupThread = nil end
-    if state.autoThread  then task.cancel(state.autoThread);  state.autoThread  = nil end
+    if state.autoThread   then task.cancel(state.autoThread);   state.autoThread   = nil end
     lastHoverPos, lastLookPos = nil, nil
     setTarget(nil)
     print("[Hover] ВЫКЛЮЧЕНО")
@@ -342,127 +469,40 @@ local function start()
 end
 
 -- ============================================================
---  ПОЛНЫЙ ЦИКЛ ПЕРЕЗАПУСКА
+--  ДАНЖ: RESET → TELEPORT в Animal Sim
 -- ============================================================
-local function resetCharacter()
+local function fullRestartCycle(reason)
+    if state.rejoining then return false end
+    state.rejoining = true
+    print(("[Restart] %s"):format(reason or "manual"))
+    pcall(stop)
+
+    setupQueueOnTeleport()
+
     local char = player.Character
     local hum  = char and char:FindFirstChildOfClass("Humanoid")
     if hum then
-        print("[Restart] Сброс персонажа...")
+        print("[Restart] Сброс персонажа")
         hum.Health = 0
-        -- Ждём респавна
-        local timeout = tick() + 10
-        while player.Character == char and tick() < timeout do
-            task.wait(0.2)
-        end
-        task.wait(1) -- пауза чтобы модель прогрузилась
-        print("[Restart] Персонаж переродился")
+        local t0 = tick()
+        while player.Character == char and (tick() - t0) < 8 do task.wait(0.2) end
+        task.wait(1)
     end
-end
 
-local function fullRestartCycle()
-    if state.rejoining then return end
-    state.rejoining = true
-    print("[Restart] НАЧАЛО ПОЛНОГО ЦИКЛА ПЕРЕЗАПУСКА")
-    pcall(stop)
-
-    -- 1. Ресет персонажа
-    resetCharacter()
-
-    -- 2. Телепорт в Animal Simulator
-    local TARGET_PLACE_ID = 5712833750
-    print(("[Restart] Телепорт в Animal Simulator (%d)..."):format(TARGET_PLACE_ID))
-    local teleported = pcall(function()
-        Teleport:TeleportAsync(TARGET_PLACE_ID, { player })
+    print("[Restart] Телепорт в Animal Simulator")
+    local ok = pcall(function()
+        Teleport:TeleportAsync(ANIMAL_SIM_PLACE_ID, { player })
     end)
-    if not teleported then
-        warn("[Restart] TeleportAsync не сработал, пробую Teleport...")
-        pcall(function()
-            Teleport:Teleport(TARGET_PLACE_ID, player)
-        end)
+    if not ok then
+        pcall(function() Teleport:Teleport(ANIMAL_SIM_PLACE_ID, player) end)
     end
-    -- Ждём телепорта (скрипт обычно умирает здесь, если телепорт успешен)
-    task.wait(5)
-    state.rejoining = false
-    print("[Restart] Если ты видишь это — телепорт не удался. Цикл прерван.")
+
+    task.delay(15, function() state.rejoining = false end)
+    return true
 end
 
 -- ============================================================
---  ФУНКЦИЯ ВЫПОЛНЕНИЯ ПОСЛЕ ТЕЛЕПОРТА (ЗАПУСКАЕТСЯ ИЗВНЕ)
--- ============================================================
--- Эта функция должна быть вызвана после того, как игрок оказался в Animal Simulator.
--- Обычно её вызывает основной скрипт после автозагрузки.
-local function doPostTeleportStartup()
-    print("[PostTeleport] Ожидание полной загрузки...")
-    -- waitForFullLoad() -- если есть, используем
-    task.wait(2)
-
-    local char = player.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    local root = char and char:FindFirstChild("HumanoidRootPart")
-
-    if not hum or not root then
-        warn("[PostTeleport] Персонаж не готов")
-        return
-    end
-
-    -- 3. Идём к точке
-    print("[PostTeleport] Иду к точке " .. tostring(DUNGEON_POS))
-    hum:MoveTo(DUNGEON_POS)
-    local startTime = tick()
-    local reached = false
-    while tick() - startTime < DUNGEON_WALK_TIMEOUT do
-        local r = char:FindFirstChild("HumanoidRootPart")
-        if not r then break end
-        if (r.Position - DUNGEON_POS).Magnitude < 5 then
-            reached = true
-            break
-        end
-        task.wait(0.2)
-    end
-    if reached then
-        print("[PostTeleport] Дошёл до точки")
-    else
-        warn("[PostTeleport] Не дошёл до точки за " .. DUNGEON_WALK_TIMEOUT .. "с, но продолжаю...")
-    end
-
-    -- 4. Нажимаем кнопку Start в DungeonPartyGui
-    task.wait(1)
-    local pg = player:FindFirstChild("PlayerGui")
-    if pg then
-        local gui = pg:FindFirstChild("DungeonPartyGui")
-        if gui then
-            local panel = gui:FindFirstChild("Panel")
-            if panel then
-                local startBtn = panel:FindFirstChild("Start")
-                if startBtn then
-                    print("[PostTeleport] Нажимаю Start в DungeonPartyGui")
-                    clickGuiButton(startBtn)
-                    task.wait(1)
-                else
-                    warn("[PostTeleport] Кнопка Start не найдена")
-                end
-            else
-                warn("[PostTeleport] Panel не найден")
-            end
-        else
-            warn("[PostTeleport] DungeonPartyGui не найден")
-        end
-    end
-
-    -- 5. Запускаем основной скрипт
-    print("[PostTeleport] Запускаю основной скрипт...")
-    -- Здесь должен быть вызов функции, которая загружает основной скрипт
-    -- Например, если основной скрипт загружается через LOADER_URL:
-    if LOADER_URL ~= "" then
-        pcall(function()
-            loadstring(game:HttpGet(LOADER_URL))()
-        end)
-    end
-end
-
--- ============================================================
---  МОНИТОР TOY (ТЕПЕРЬ ВЫЗЫВАЕТ fullRestartCycle)
+--  ДАНЖ: МОНИТОРЫ
 -- ============================================================
 local function getToyLabel()
     local p = Players:FindFirstChild(TOY_PLAYER_NAME)
@@ -477,47 +517,45 @@ local function getToyLabel()
 end
 
 local function toyMonitor()
-    local labelNilSince = 0
-    local toyGoneSince  = 0
-    local lastAttempt   = 0
-
+    local labelNil, toyGone, lastAttempt = 0, 0, 0
     while true do
         local sleepFor = TOY_CHECK_DELAY
         if TOY_MONITOR_ENABLED then
             local label = getToyLabel()
             if not label then
-                if labelNilSince == 0 then labelNilSince = tick() end
+                if labelNil == 0 then labelNil = tick() end
                 if state.toySeen then sleepFor = TOY_RECHECK_DELAY end
-                if state.toySeen and (tick() - labelNilSince) > TOY_LABEL_NIL_GRACE
-                   and not state.rejoining and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
+                if state.toySeen
+                   and (tick() - labelNil) > TOY_LABEL_NIL_GRACE
+                   and not state.rejoining
+                   and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
                     lastAttempt = tick()
-                    print("[Toy] Label пропал — ЗАПУСК ЦИКЛА ПЕРЕЗАПУСКА")
-                    fullRestartCycle()
+                    fullRestartCycle("Toy label пропал")
                 end
             else
-                labelNilSince = 0
+                labelNil = 0
                 local text = ""
                 pcall(function() text = label.Text or "" end)
                 local hasToy = string.find(text, TOY_STRING, 1, true) ~= nil
                 if hasToy then
                     if not state.toySeen then
                         print("[Toy] Toy появился")
-                    elseif toyGoneSince ~= 0 then
-                        print(("[Toy] Toy вернулся через %.2fс"):format(tick() - toyGoneSince))
+                    elseif toyGone ~= 0 then
+                        print(("[Toy] Toy вернулся через %.2fс"):format(tick() - toyGone))
                     end
-                    toyGoneSince = 0
+                    toyGone = 0
                     state.toySeen = true
                 elseif state.toySeen then
                     sleepFor = TOY_RECHECK_DELAY
-                    if toyGoneSince == 0 then
-                        toyGoneSince = tick()
+                    if toyGone == 0 then
+                        toyGone = tick()
                         print("[Toy] Toy пропал — проверка...")
                     end
-                    if tick() - toyGoneSince >= TOY_GONE_DELAY
-                       and not state.rejoining and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
+                    if tick() - toyGone >= TOY_GONE_DELAY
+                       and not state.rejoining
+                       and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
                         lastAttempt = tick()
-                        print("[Toy] Toy не вернулся — ЗАПУСК ЦИКЛА ПЕРЕЗАПУСКА")
-                        fullRestartCycle()
+                        fullRestartCycle("Toy не вернулся за 2с")
                     end
                 end
             end
@@ -526,44 +564,39 @@ local function toyMonitor()
     end
 end
 
--- ============================================================
---  NPC-МОНИТОР (ТЕПЕРЬ ВЫЗЫВАЕТ fullRestartCycle)
--- ============================================================
 local function npcMonitor()
     local startupStart = tick()
-    local npcGoneSince = 0
-    local lastAttempt  = 0
-    local everSawNpc   = false
-
+    local npcGone, lastAttempt = 0, 0
+    local everSaw = false
     while true do
         if NPC_MONITOR_ENABLED then
             local npc = getNPC()
             if npc then
-                if not everSawNpc then
+                if not everSaw then
                     print("[NPC] NPC появился")
-                    everSawNpc = true
-                elseif npcGoneSince ~= 0 then
-                    print(("[NPC] NPC вернулся через %.2fс"):format(tick() - npcGoneSince))
+                    everSaw = true
+                elseif npcGone ~= 0 then
+                    print(("[NPC] NPC вернулся через %.2fс"):format(tick() - npcGone))
                 end
-                npcGoneSince = 0
+                npcGone = 0
             else
-                if not everSawNpc then
+                if not everSaw then
                     if (tick() - startupStart) > NPC_START_GRACE
-                       and not state.rejoining and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
+                       and not state.rejoining
+                       and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
                         lastAttempt = tick()
-                        warn("[NPC] NPC не появился — ЗАПУСК ЦИКЛА ПЕРЕЗАПУСКА")
-                        fullRestartCycle()
+                        fullRestartCycle("NPC не появился")
                     end
                 else
-                    if npcGoneSince == 0 then
-                        npcGoneSince = tick()
+                    if npcGone == 0 then
+                        npcGone = tick()
                         print("[NPC] NPC пропал — проверка...")
                     end
-                    if tick() - npcGoneSince >= NPC_GONE_DELAY
-                       and not state.rejoining and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
+                    if tick() - npcGone >= NPC_GONE_DELAY
+                       and not state.rejoining
+                       and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
                         lastAttempt = tick()
-                        warn("[NPC] NPC отсутствует — ЗАПУСК ЦИКЛА ПЕРЕЗАПУСКА")
-                        fullRestartCycle()
+                        fullRestartCycle("NPC отсутствует долго")
                     end
                 end
             end
@@ -573,36 +606,94 @@ local function npcMonitor()
 end
 
 -- ============================================================
---  КЛАВИШИ
+--  ANIMAL SIM: ХОДЬБА + START
 -- ============================================================
-for _, c in ipairs(state.conns) do pcall(function() c:Disconnect() end) end
-state.conns = {}
+local function runAnimalSimMode()
+    print("[AnimalSim] Режим Animal Simulator")
+    task.spawn(function()
+        waitForFullLoad()
+        task.wait(ANIMAL_SIM_POST_WAIT)
 
-table.insert(state.conns, UIS.InputBegan:Connect(function(input, gp)
-    if gp then return end
-    if input.KeyCode == Enum.KeyCode.K then
-        if state.enabled then stop() else start() end
-    elseif input.KeyCode == Enum.KeyCode.J then
-        fullRestartCycle()
-    end
-end))
+        setupQueueOnTeleport()
+
+        walkToPoint(DUNGEON_POS, DUNGEON_WALK_TIMEOUT)
+
+        task.wait(0.5)
+        local pg = player:FindFirstChild("PlayerGui")
+        local startBtn
+        if pg then
+            local gui = pg:WaitForChild("DungeonPartyGui", 10)
+            if gui then
+                local panel = gui:WaitForChild("Panel", 5)
+                if panel then
+                    startBtn = panel:WaitForChild("Start", 5)
+                end
+            end
+        end
+
+        if startBtn then
+            print("[AnimalSim] Жму Start")
+            clickGuiButton(startBtn)
+            task.wait(1.5)
+            if game.PlaceId == ANIMAL_SIM_PLACE_ID then
+                print("[AnimalSim] Ещё не телепортировало — жму повторно")
+                clickGuiButton(startBtn)
+            end
+        else
+            warn("[AnimalSim] Кнопка Start не найдена")
+        end
+    end)
+end
 
 -- ============================================================
---  АВТОСТАРТ
+--  ДАНЖ: ЗАПУСК
 -- ============================================================
-task.spawn(function()
-    task.wait(LOAD_STARTUP_DELAY)
-    print("[Init] Запуск мониторов и ховера...")
-    task.spawn(toyMonitor)
-    task.spawn(npcMonitor)
-    start()
-end)
+local function runDungeonMode()
+    print("[Dungeon] Режим данжа")
 
--- Экспортируем функцию для вызова после телепорта
+    for _, c in ipairs(state.conns) do pcall(function() c:Disconnect() end) end
+    state.conns = {}
+
+    table.insert(state.conns, UIS.InputBegan:Connect(function(input, gp)
+        if gp then return end
+        if input.KeyCode == Enum.KeyCode.K then
+            if state.enabled then stop() else start() end
+        elseif input.KeyCode == Enum.KeyCode.J then
+            fullRestartCycle("manual (J)")
+        end
+    end))
+
+    -- Безопасная подписка (player гарантированно есть)
+    table.insert(state.conns, player.CharacterAdded:Connect(function()
+        state.autoClicked = false
+    end))
+
+    task.spawn(function()
+        waitForFullLoad()
+        if state.rejoining then
+            print("[Load] Реджоин активен — пропуск автостарта")
+            return
+        end
+        print("[Init] Запуск мониторов и ховера")
+        task.spawn(toyMonitor)
+        task.spawn(npcMonitor)
+        start()
+    end)
+end
+
 getgenv().HoverToggle = {
     start = start,
     stop = stop,
-    state = state,
     restart = fullRestartCycle,
-    postTeleportStartup = doPostTeleportStartup
+    state = state,
+    isAnimalSim = IS_ANIMAL_SIM
 }
+
+-- ============================================================
+--  ГЛАВНЫЙ ВЫБОР
+-- ============================================================
+if IS_ANIMAL_SIM then
+    runAnimalSimMode()
+else
+    runDungeonMode()
+end
