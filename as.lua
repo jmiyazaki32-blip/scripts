@@ -5,9 +5,8 @@
 --  НИЗКОЕ HP → телепорт к зелью → назад.
 --  Pickup_Weapon → телепорт к оружию → назад, НЕЗАВИСИМО ОТ HP.
 --  Fireball в бэкпаке → берёт в руки → нажимает AutoAttack.
---  ЖДЁТ ПОЛНОЙ ЗАГРУЗКИ ИГРЫ перед стартом.
---  Toy пропал → ждём 2 секунды (вдруг вернётся) → реджоин.
---  Надёжный реджоин: не выходит из монитора при неудаче, повторяет.
+--  ЖДЁТ ПОЛНОЙ ЗАГРУЗКИ (2с) перед стартом.
+--  Toy пропал → ТУРБО-перепроверка 0.15с × 2с → если не вернулся, реджоин.
 --  K — вкл/выкл | J — ручной реджоин | R — сброс цели | N — сброс Auto
 -- ============================================================
 
@@ -52,15 +51,16 @@ local FIREBALL_EQUIP_RETRY = 0.2
 local TOY_MONITOR_ENABLED = true
 local TOY_PLAYER_NAME     = "1thAprilJoke"
 local TOY_STRING          = "Toy"
-local TOY_CHECK_DELAY     = 0.5
-local TOY_GONE_DELAY      = 2.0    -- ждём 2с после пропажи Toy перед реджоином
-local TOY_LABEL_NIL_GRACE = 5.0    -- grace если label пропал полностью
-local REJOIN_RETRY_COOLDOWN = 5.0  -- пауза между попытками реджоина
-local REJOIN_RESET_TIMEOUT  = 15.0 -- если за это время не выкинуло — сброс и повтор
+local TOY_CHECK_DELAY     = 0.5    -- обычная частота проверки
+local TOY_RECHECK_DELAY   = 0.15   -- турбо-частота, когда Toy пропал
+local TOY_GONE_DELAY      = 2.0    -- сколько Toy должен отсутствовать
+local TOY_LABEL_NIL_GRACE = 5.0    -- grace для полностью отсутствующего label
+local REJOIN_RETRY_COOLDOWN = 5.0
+local REJOIN_RESET_TIMEOUT  = 15.0
 
 -- === ЗАГРУЗКА ===
 local LOAD_TIMEOUT       = 60
-local LOAD_STARTUP_DELAY = 1.0
+local LOAD_STARTUP_DELAY = 2.0    -- ждём 2с после реджоина перед стартом
 
 -- === STATE ===
 local state = getgenv().HoverTargetState
@@ -153,7 +153,7 @@ local function getPickupHitbox(pickupName)
 end
 
 -- ============================================================
---  ЖДЁМ ПОЛНОЙ ЗАГРУЗКИ
+--  ЖДЁМ ПОЛНОЙ ЗАГРУЗКИ (2с после реджоина)
 -- ============================================================
 local function waitForFullLoad()
     local t0 = tick()
@@ -184,8 +184,9 @@ local function waitForFullLoad()
     end
     print("[Load] HumanoidRootPart на месте.")
 
+    print(("[Load] Пауза %.1fс перед стартом (для GUI/NPC)..."):format(LOAD_STARTUP_DELAY))
     task.wait(LOAD_STARTUP_DELAY)
-    print("[Load] Полная загрузка завершена.")
+    print("[Load] Полная загрузка + пауза завершены.")
 end
 
 -- ============================================================
@@ -477,13 +478,11 @@ local function doRejoin(reason)
 
     local ok = pcall(function() Teleport:Teleport(game.PlaceId, player) end)
     if not ok then
-        print("[Rejoin] Teleport не сработал, пробую TeleportToPlaceInstance...")
         ok = pcall(function()
             Teleport:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
         end)
     end
     if not ok then
-        print("[Rejoin] TeleportToPlaceInstance тоже не сработал, пробую TeleportAsync...")
         pcall(function()
             Teleport:TeleportAsync(game.PlaceId, { player })
         end)
@@ -491,7 +490,7 @@ local function doRejoin(reason)
 
     task.delay(REJOIN_RESET_TIMEOUT, function()
         if state.rejoining then
-            warn("[Rejoin] Прошло " .. REJOIN_RESET_TIMEOUT .. "с — телепорт не удался. Сброс для повтора.")
+            warn("[Rejoin] Прошло " .. REJOIN_RESET_TIMEOUT .. "с — сброс для повтора.")
             state.rejoining = false
         end
     end)
@@ -500,7 +499,7 @@ local function doRejoin(reason)
 end
 
 -- ============================================================
---  МОНИТОР TOY (с задержкой 2с после пропажи)
+--  МОНИТОР TOY (турбо-перепроверка 2с)
 -- ============================================================
 local function getToyLabel()
     local p = Players:FindFirstChild(TOY_PLAYER_NAME)
@@ -516,22 +515,26 @@ end
 
 local function toyMonitor()
     local labelNilSince = 0
-    local toyGoneSince  = 0     -- момент, когда Toy пропал из существующего label
+    local toyGoneSince  = 0
     local lastAttempt   = 0
 
     while true do
+        local sleepFor = TOY_CHECK_DELAY
+
         if TOY_MONITOR_ENABLED then
             local label = getToyLabel()
 
             if not label then
                 if labelNilSince == 0 then labelNilSince = tick() end
-                -- Label отсутствует давно — считаем, что Toy тоже ушёл
+                -- Переключение в турбо-режим, пока Toy считается пропавшим
+                if state.toySeen then sleepFor = TOY_RECHECK_DELAY end
+
                 if state.toySeen
                    and (tick() - labelNilSince) > TOY_LABEL_NIL_GRACE
                    and not state.rejoining
                    and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
                     lastAttempt = tick()
-                    print("[Toy] Label пропал более чем на " .. TOY_LABEL_NIL_GRACE .. "с — реджоин")
+                    print("[Toy] Label пропал > " .. TOY_LABEL_NIL_GRACE .. "с — реджоин")
                     doRejoin("Toy label пропал")
                 end
             else
@@ -541,21 +544,22 @@ local function toyMonitor()
                 local hasToy = string.find(text, TOY_STRING, 1, true) ~= nil
 
                 if hasToy then
+                    -- Toy на месте
                     if not state.toySeen then
                         print("[Toy] Toy появился в WaveBar")
+                    elseif toyGoneSince ~= 0 then
+                        local backAfter = tick() - toyGoneSince
+                        print(("[Toy] Toy вернулся через %.2fс — отмена реджоина"):format(backAfter))
                     end
-                    -- Toy вернулся / ещё здесь — сбрасываем таймер пропажи
-                    if toyGoneSince ~= 0 then
-                        print("[Toy] Toy вернулся — таймер реджоина сброшен")
-                        toyGoneSince = 0
-                    end
+                    toyGoneSince = 0
                     state.toySeen = true
-
                 elseif state.toySeen then
-                    -- Toy был, теперь нет: стартуем 2-секундный таймер
+                    -- Toy пропал — турбо-перепроверка
+                    sleepFor = TOY_RECHECK_DELAY
                     if toyGoneSince == 0 then
                         toyGoneSince = tick()
-                        print("[Toy] Toy пропал — жду " .. TOY_GONE_DELAY .. "с перед реджоином...")
+                        print("[Toy] Toy пропал — турбо-перепроверка " ..
+                              TOY_GONE_DELAY .. "с (каждые " .. TOY_RECHECK_DELAY .. "с)")
                     end
 
                     local goneFor = tick() - toyGoneSince
@@ -563,13 +567,14 @@ local function toyMonitor()
                        and not state.rejoining
                        and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
                         lastAttempt = tick()
-                        print(("[Toy] Toy не вернулся за %.1fс — реджоин"):format(goneFor))
-                        doRejoin("Toy пропал из WaveBar (после задержки)")
+                        print(("[Toy] Подтверждено: Toy отсутствует %.2fс — реджоин"):format(goneFor))
+                        doRejoin("Toy пропал (подтверждено 2с)")
                     end
                 end
             end
         end
-        task.wait(TOY_CHECK_DELAY)
+
+        task.wait(sleepFor)
     end
 end
 
@@ -603,7 +608,7 @@ end))
 getgenv().HoverToggle = { start = start, stop = stop, toggle = toggle, rejoin = doRejoin, state = state }
 
 -- ============================================================
---  АВТОСТАРТ
+--  АВТОСТАРТ (после полной загрузки + 2с пауза)
 -- ============================================================
 task.spawn(function()
     waitForFullLoad()
