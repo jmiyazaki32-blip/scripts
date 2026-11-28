@@ -3,6 +3,8 @@
 --   • ANIMAL SIMULATOR (5712833750) → ходьба к точке + клик Start
 --   • ДАНЖ → hover + auto-attack + Toy/NPC мониторинг
 --  При падении Toy/NPC: reset → телепорт на VIP-сервер → автозагрузка
+--  AutoAttack: читаем CenterNotification.AutoAttackState.Visible,
+--              при OFF кликаем TopbarStandard...ClickRegion
 -- ============================================================
 
 local Players     = game:GetService("Players")
@@ -38,10 +40,8 @@ local LOADER_URL  = "https://raw.githubusercontent.com/jmiyazaki32-blip/scripts/
 local LOADER_CODE = ""
 
 -- === VIP-СЕРВЕР ===
--- Вставь сюда код из ссылки (параметр code=...)
 local VIP_ACCESS_CODE = "1cef346df6d76d4a8f9aad862a64b240"
--- Если известен PrivateServerId (game.PrivateServerId на том сервере) — можно указать его:
-local VIP_SERVER_ID   = "" -- например, "abc123..." (опционально)
+local VIP_SERVER_ID   = "" -- опционально: PrivateServerId
 
 -- === НАСТРОЙКИ ДАНЖА ===
 local HEIGHT_ABOVE   = 7
@@ -100,7 +100,6 @@ state.lastPotionTime = state.lastPotionTime or 0
 state.lastWeaponTime = state.lastWeaponTime or 0
 state.rejoining      = state.rejoining      or false
 state.toySeen        = state.toySeen        or false
-state.autoClicked    = state.autoClicked    or false
 getgenv().HoverTargetState = state
 
 local function getNPC() return workspace:FindFirstChild("NPC") end
@@ -305,7 +304,7 @@ local function findFireballTool()
     return nil, false
 end
 
--- === ИНДИКАТОР AUTOATTACKSTATE ===
+-- ИНДИКАТОР СТАТУСА (только читаем Visible)
 local function getAutoAttackStateIndicator()
     local pg = player:FindFirstChild("PlayerGui")
     if not pg then return nil end
@@ -314,7 +313,7 @@ local function getAutoAttackStateIndicator()
     return cn:FindFirstChild("AutoAttackState")
 end
 
--- === СТАРАЯ КНОПКА (Topbar) ===
+-- КНОПКА Topbar (по ней кликаем, чтобы включить авто)
 local function getAutoAttackButton()
     local pg = player:FindFirstChild("PlayerGui")
     if not pg then return nil end
@@ -399,42 +398,38 @@ local function pickupLoop()
     end
 end
 
+-- === АВТО-АТАКА (правильная логика) ===
 local function autoLoop()
-    local nextCheck = 0
+    local nextCheck   = 0
+    local lastClickAt = 0
+
     while state.enabled do
         if not state.rejoining and tick() >= nextCheck then
             nextCheck = tick() + FIREBALL_EQUIP_RETRY
+
             local char = player.Character
             local hum  = char and char:FindFirstChildOfClass("Humanoid")
             if hum then
-                -- Fireball
+                -- 1) Fireball в руки
                 local tool, equipped = findFireballTool()
                 if tool and not equipped then
                     pcall(function() hum:EquipTool(tool) end)
                     task.wait(0.1)
-                    tool, equipped = findFireballTool()
                 end
 
-                -- 1) Проверяем CenterNotification.AutoAttackState.Visible
+                -- 2) Читаем статус авто через индикатор
                 local indicator = getAutoAttackStateIndicator()
-                if indicator and indicator:IsA("GuiObject") and not indicator.Visible then
-                    print("[Auto] AutoAttackState.Visible == false — включаю авто")
-                    clickGuiButton(indicator)
-                    task.wait(0.3)
-                end
+                local autoIsOn  = indicator and indicator:IsA("GuiObject") and indicator.Visible
 
-                -- 2) Если Fireball в руках и авто ещё не нажато — жмём Topbar-кнопку
-                if equipped then
-                    if not state.autoClicked then
-                        local btn = getAutoAttackButton()
-                        if btn then
-                            print("[Auto] Fireball в руках — включаю AutoAttack (Topbar)")
-                            clickGuiButton(btn)
-                            state.autoClicked = true
-                        end
+                -- 3) Если авто выключено — жмём Topbar ClickRegion
+                if not autoIsOn and (tick() - lastClickAt) > 0.8 then
+                    local btn = getAutoAttackButton()
+                    if btn then
+                        print("[Auto] AutoAttackState OFF — жму Topbar ClickRegion для включения")
+                        clickGuiButton(btn)
+                        lastClickAt = tick()
+                        task.wait(0.4)
                     end
-                else
-                    state.autoClicked = false
                 end
             end
         end
@@ -500,7 +495,7 @@ local function doVipTeleport()
     local placeId = game.PlaceId
     print("[VipTeleport] Пробую VIP-телепорт...")
 
-    -- Попытка 1: ReservedServerAccessCode (код из ссылки)
+    -- 1) ReservedServerAccessCode
     local ok = pcall(function()
         local options = Instance.new("TeleportOptions")
         options.ReservedServerAccessCode = VIP_ACCESS_CODE
@@ -513,7 +508,7 @@ local function doVipTeleport()
     end
     warn("[VipTeleport] ReservedServerAccessCode не сработал")
 
-    -- Попытка 2: VipServerId (если известен PrivateServerId)
+    -- 2) VipServerId
     if VIP_SERVER_ID ~= "" then
         local ok2 = pcall(function()
             local options = Instance.new("TeleportOptions")
@@ -528,7 +523,7 @@ local function doVipTeleport()
         warn("[VipTeleport] VipServerId не сработал")
     end
 
-    -- Fallback: вернуться на тот же сервер через JobId
+    -- 3) Fallback через JobId
     local ok3 = pcall(function()
         Teleport:TeleportToPlaceInstance(placeId, game.JobId, player)
     end)
@@ -538,7 +533,7 @@ local function doVipTeleport()
         return true
     end
 
-    -- Последний fallback: обычный Teleport (может кинуть на другой сервер)
+    -- 4) Последний fallback
     pcall(function()
         Teleport:Teleport(placeId, player)
     end)
@@ -733,7 +728,8 @@ local function runDungeonMode()
     end))
 
     table.insert(state.conns, player.CharacterAdded:Connect(function()
-        state.autoClicked = false
+        -- при респавне авто-атаку надо заново активировать,
+        -- индикатор сам покажет OFF → autoLoop кликнет Topbar
     end))
 
     task.spawn(function()
