@@ -4,8 +4,7 @@
 --  Новая цель = та, у кого БОЛЬШЕ ВСЕГО HP.
 --  НИЗКОЕ HP → телепорт к зелью → назад.
 --  Pickup_Weapon → телепорт к оружию → назад, НЕЗАВИСИМО ОТ HP.
---  Fireball в бэкпаке → берёт в руки.
---  Ищет GUI-кнопку с текстом "Auto" и нажимает её РОВНО ОДИН РАЗ.
+--  Fireball в бэкпаке → берёт в руки и включает AutoAttack.
 --  Toy пропал из WaveBar.TextLabel → перезаход + автозагрузка + АВТОСТАРТ.
 --  K — вкл/выкл | J — ручной реджоин | R — сброс цели | N — сбросить Auto-клик
 -- ============================================================
@@ -42,12 +41,10 @@ local WEAPON_DURATION  = 1.0
 local WEAPON_COOLDOWN  = 5.0
 local WEAPON_OFFSET_Y  = 3
 
--- === FIREBALL / AUTO ===
+-- === FIREBALL / AUTOATTACK ===
 local FIREBALL_ENABLED     = true
 local FIREBALL_NAME        = "Fireball"
-local FIREBALL_EQUIP_RETRY = 1.0
-local AUTO_BUTTON_TEXT     = "Auto"      -- ищется в .Text кнопки (регистронезависимо)
-local AUTO_SEARCH_DELAY    = 0.3         -- как часто искать кнопку, пока не найдём
+local FIREBALL_EQUIP_RETRY = 0.2         -- как часто проверять, в руках ли фаерболл
 
 -- === TOY-МОНИТОР ===
 local TOY_MONITOR_ENABLED = true
@@ -66,14 +63,13 @@ if not state then
         loopThread     = nil,
         clickThread    = nil,
         pickupThread   = nil,
-        fireballThread = nil,
+        autoThread     = nil,
         renderConn     = nil,
         atPickup       = false,
         lastPotionTime = 0,
         lastWeaponTime = 0,
         rejoining      = false,
         toySeen        = false,
-        fireballEquipped = false,
         autoClicked    = false,
     }
     getgenv().HoverTargetState = state
@@ -85,7 +81,6 @@ state.lastPotionTime = state.lastPotionTime or 0
 state.lastWeaponTime = state.lastWeaponTime or 0
 state.rejoining      = state.rejoining      or false
 state.toySeen        = state.toySeen        or false
-state.fireballEquipped = state.fireballEquipped or false
 state.autoClicked    = (state.autoClicked ~= nil) and state.autoClicked or false
 
 local function getNPC() return workspace:FindFirstChild("NPC") end
@@ -148,7 +143,7 @@ local function getPickupHitbox(pickupName)
 end
 
 -- ============================================================
---  FIREBALL (экипировка)
+--  ПОИСК И ЭКИПИРОВКА FIREBALL
 -- ============================================================
 local function findFireballTool()
     local char = player.Character
@@ -170,59 +165,52 @@ local function findFireballTool()
 end
 
 -- ============================================================
---  AUTO-КНОПКА: поиск GUI с текстом "Auto" и клик по ней
+--  ПОИСК И КЛИК AUTOATTACK
 -- ============================================================
-local function getGuiRoots()
-    local roots = {}
+local function getAutoAttackButton()
     local pg = player:FindFirstChild("PlayerGui")
-    if pg then table.insert(roots, pg) end
-    -- CoreGui (если экзекутор разрешает)
-    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
-    if ok and cg then table.insert(roots, cg) end
-    return roots
-end
-
-local function findAutoButton()
-    local needle = string.lower(AUTO_BUTTON_TEXT)
-    for _, root in ipairs(getGuiRoots()) do
-        for _, d in ipairs(root:GetDescendants()) do
-            if d:IsA("GuiButton") and d.Visible then
-                local txt = ""
-                pcall(function() txt = d.Text or "" end)
-                if string.find(string.lower(txt), needle, 1, true) then
-                    return d
-                end
-            end
+    if not pg then return nil end
+    
+    -- Пытаемся найти напрямую по жесткому пути
+    local ok, btn = pcall(function()
+        return pg.TopbarStandard.Holders.Left.AutoAttack.IconButton.Menu.IconSpot.ClickRegion
+    end)
+    if ok and btn then return btn end
+    
+    -- Фолбэк: ищем ClickRegion внутри AutoAttack (на случай смены путей)
+    local aa = pg:FindFirstChild("TopbarStandard", true) 
+    if aa then
+        local auto = aa:FindFirstChild("AutoAttack", true)
+        if auto then
+            return auto:FindFirstChild("ClickRegion", true)
         end
     end
     return nil
 end
 
 local function clickGuiButton(btn)
-    -- 1) VirtualUser по позиции (работает почти везде)
+    -- 1) Клик по позиции через VirtualUser (работает даже для Frame-ов)
     local ok = pcall(function()
         local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
         VirtualUser:Button1Down(pos)
         task.wait(0.03)
         VirtualUser:Button1Up(pos)
     end)
-
-    -- 2) firesignal
-    if type(firesignal) == "function" then
-        pcall(function() firesignal(btn.MouseButton1Click) end)
-        pcall(function() firesignal(btn.Activated) end)
+    
+    -- 2) firesignal (если это GuiButton)
+    if btn:IsA("GuiButton") then
+        if type(firesignal) == "function" then
+            pcall(function() firesignal(btn.MouseButton1Click) end)
+            pcall(function() firesignal(btn.Activated) end)
+        end
     end
-
+    
     -- 3) getconnections
     if type(getconnections) == "function" then
         pcall(function()
-            for _, c in ipairs(getconnections(btn.MouseButton1Click)) do c:Fire() end
-        end)
-        pcall(function()
-            for _, c in ipairs(getconnections(btn.Activated)) do c:Fire() end
+            for _, c in ipairs(getconnections(btn.InputBegan)) do c:Fire() end
         end)
     end
-
     return ok
 end
 
@@ -305,42 +293,52 @@ local function pickupLoop()
     end
 end
 
--- Fireball: (1) экипировка, (2) НАЙТИ Auto-кнопку и нажать ОДИН раз
-local function fireballLoop()
-    local nextEquipAttempt = 0
-    local nextAutoSearch   = 0
+-- Цикл проверки Fireball и включения AutoAttack
+local function autoLoop()
+    local nextCheck = 0
     while state.enabled do
-        if FIREBALL_ENABLED and not state.rejoining then
+        if not state.rejoining and tick() >= nextCheck then
+            nextCheck = tick() + FIREBALL_EQUIP_RETRY
 
-            -- Экипировка Fireball (не блокирует поиск Auto-кнопки)
             local char = player.Character
             local hum  = char and char:FindFirstChildOfClass("Humanoid")
             if hum then
                 local tool, equipped = findFireballTool()
-                if tool and not equipped and tick() >= nextEquipAttempt then
-                    nextEquipAttempt = tick() + FIREBALL_EQUIP_RETRY
-                    print("[Fireball] Беру в руки:", tool.Name)
+
+                -- Если фаерболл в бэкпаке, но не в руках — берем
+                if tool and not equipped then
                     pcall(function() hum:EquipTool(tool) end)
-                    if not state.fireballEquipped then
+                    task.wait(0.1) -- Ждем экипировки
+                    tool, equipped = findFireballTool()
+                    -- Фолбэк, если EquipTool не сработал
+                    if not equipped and tool then
                         pcall(function() tool.Parent = char end)
+                        task.wait(0.1)
+                        tool, equipped = findFireballTool()
                     end
                 end
-                state.fireballEquipped = tool and equipped or false
-            end
 
-            -- Auto-кнопка: ищем и кликаем РОВНО ОДИН РАЗ
-            if not state.autoClicked and tick() >= nextAutoSearch then
-                nextAutoSearch = tick() + AUTO_SEARCH_DELAY
-                local btn = findAutoButton()
-                if btn then
-                    print("[Auto] Нашёл кнопку:", btn:GetFullName())
-                    clickGuiButton(btn)
-                    state.autoClicked = true
-                    print("[Auto] Нажал. Повторно кликать не буду (сброс: клавиша N).")
+                -- Если фаерболл в руках, нажимаем авто-атаку
+                if equipped then
+                    if not state.autoClicked then
+                        local btn = getAutoAttackButton()
+                        if btn then
+                            print("[Auto] Fireball в руках. Включаю AutoAttack...")
+                            clickGuiButton(btn)
+                            state.autoClicked = true
+                        end
+                    end
+                else
+                    -- Если фаерболл исчез (например, умер), сбрасываем флаг,
+                    -- чтобы при следующем взятии снова включить авто-атаку
+                    if state.autoClicked then
+                        state.autoClicked = false
+                        print("[Auto] Fireball потерян. Флаг Auto сброшен.")
+                    end
                 end
             end
         end
-        task.wait(0.05)
+        task.wait(0.1)
     end
 end
 
@@ -376,7 +374,7 @@ local function stop()
     if state.loopThread     then task.cancel(state.loopThread);     state.loopThread     = nil end
     if state.clickThread    then task.cancel(state.clickThread);    state.clickThread    = nil end
     if state.pickupThread   then task.cancel(state.pickupThread);   state.pickupThread   = nil end
-    if state.fireballThread then task.cancel(state.fireballThread); state.fireballThread = nil end
+    if state.autoThread     then task.cancel(state.autoThread);     state.autoThread     = nil end
     lastHoverPos, lastLookPos = nil, nil
     setTarget(nil)
     print("[Hover] ВЫКЛЮЧЕНО")
@@ -391,7 +389,7 @@ local function start()
     state.loopThread     = task.spawn(watchLoop)
     state.clickThread    = task.spawn(clickLoop)
     state.pickupThread   = task.spawn(pickupLoop)
-    state.fireballThread = task.spawn(fireballLoop)
+    state.autoThread     = task.spawn(autoLoop)
     state.renderConn     = RunService.RenderStepped:Connect(onRender)
     print("[Hover] ВКЛЮЧЕНО (автостарт)")
 end
@@ -476,7 +474,7 @@ local function toyMonitor()
 end
 
 -- ============================================================
---  КЛАВИШИ
+--  КЛАВИШИ И СОБЫТИЯ
 -- ============================================================
 for _, c in ipairs(state.conns) do pcall(function() c:Disconnect() end) end
 state.conns = {}
@@ -495,6 +493,12 @@ table.insert(state.conns, UIS.InputBegan:Connect(function(input, gp)
         state.autoClicked = false
         print("[Auto] Флаг сброшен — при следующей итерации кликну Auto заново")
     end
+end))
+
+-- Сброс флага при респавне персонажа
+table.insert(state.conns, player.CharacterAdded:Connect(function()
+    state.autoClicked = false
+    print("[Auto] Персонаж заспавнился, флаг Auto сброшен.")
 end))
 
 getgenv().HoverToggle = { start = start, stop = stop, toggle = toggle, rejoin = doRejoin, state = state }
