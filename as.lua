@@ -12,7 +12,22 @@ local UIS         = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
 local Teleport    = game:GetService("TeleportService")
 
+-- ============================================================
+--  ЖДЁМ LocalPlayer (важно после queue_on_teleport)
+-- ============================================================
 local player = Players.LocalPlayer
+if not player then
+    print("[Init] LocalPlayer не готов — жду...")
+    local t0 = tick()
+    while not Players.LocalPlayer and (tick() - t0) < 30 do
+        task.wait(0.1)
+    end
+    player = Players.LocalPlayer
+    if not player then
+        error("[Init] LocalPlayer не появился за 30с. Перезапусти скрипт.")
+    end
+    print("[Init] LocalPlayer появился:", player.Name)
+end
 
 -- === ОПРЕДЕЛЕНИЕ ИГРЫ ===
 local ANIMAL_SIM_PLACE_ID = 5712833750
@@ -21,7 +36,7 @@ local IS_ANIMAL_SIM = (game.PlaceId == ANIMAL_SIM_PLACE_ID)
 print(("[Init] PlaceId=%d | режим: %s")
     :format(game.PlaceId, IS_ANIMAL_SIM and "ANIMAL_SIM" or "DUNGEON"))
 
--- === ССЫЛКА НА СЕБЯ (для автозагрузки после телепортов) ===
+-- === ССЫЛКА НА СЕБЯ ===
 local LOADER_URL  = "https://raw.githubusercontent.com/jmiyazaki32-blip/scripts/refs/heads/main/as.lua"
 local LOADER_CODE = ""
 
@@ -211,7 +226,6 @@ local function walkToPoint(targetPos, timeout)
             return true
         end
 
-        -- Каждые 2с повторяем MoveTo (на случай застревания)
         if tick() - lastReissue > 2 then
             lastReissue = tick()
             pcall(function() hum:MoveTo(targetPos) end)
@@ -463,10 +477,8 @@ local function fullRestartCycle(reason)
     print(("[Restart] %s"):format(reason or "manual"))
     pcall(stop)
 
-    -- 1) Очередь на перезагрузку скрипта после телепорта
     setupQueueOnTeleport()
 
-    -- 2) Reset персонажа
     local char = player.Character
     local hum  = char and char:FindFirstChildOfClass("Humanoid")
     if hum then
@@ -477,7 +489,6 @@ local function fullRestartCycle(reason)
         task.wait(1)
     end
 
-    -- 3) Телепорт в Animal Simulator
     print("[Restart] Телепорт в Animal Simulator")
     local ok = pcall(function()
         Teleport:TeleportAsync(ANIMAL_SIM_PLACE_ID, { player })
@@ -603,13 +614,10 @@ local function runAnimalSimMode()
         waitForFullLoad()
         task.wait(ANIMAL_SIM_POST_WAIT)
 
-        -- Ставим очередь ЗАРАНЕЕ (Start телепортирует в данж)
         setupQueueOnTeleport()
 
-        -- Идём к точке
         walkToPoint(DUNGEON_POS, DUNGEON_WALK_TIMEOUT)
 
-        -- Ищем кнопку Start
         task.wait(0.5)
         local pg = player:FindFirstChild("PlayerGui")
         local startBtn
@@ -627,7 +635,6 @@ local function runAnimalSimMode()
             print("[AnimalSim] Жму Start")
             clickGuiButton(startBtn)
             task.wait(1.5)
-            -- Если мы всё ещё здесь (не телепортировало) — жмём ещё раз
             if game.PlaceId == ANIMAL_SIM_PLACE_ID then
                 print("[AnimalSim] Ещё не телепортировало — жму повторно")
                 clickGuiButton(startBtn)
@@ -644,7 +651,6 @@ end
 local function runDungeonMode()
     print("[Dungeon] Режим данжа")
 
-    -- Клавиши
     for _, c in ipairs(state.conns) do pcall(function() c:Disconnect() end) end
     state.conns = {}
 
@@ -657,6 +663,7 @@ local function runDungeonMode()
         end
     end))
 
+    -- Безопасная подписка (player гарантированно есть)
     table.insert(state.conns, player.CharacterAdded:Connect(function()
         state.autoClicked = false
     end))
@@ -674,7 +681,6 @@ local function runDungeonMode()
     end)
 end
 
--- Экспорт API
 getgenv().HoverToggle = {
     start = start,
     stop = stop,
