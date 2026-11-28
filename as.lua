@@ -2,7 +2,7 @@
 --  Универсальный скрипт с определением игры:
 --   • ANIMAL SIMULATOR (5712833750) → ходьба к точке + клик Start
 --   • ДАНЖ → hover + auto-attack + Toy/NPC мониторинг
---  При падении Toy/NPC: reset → телепорт на VIP-сервер → автозагрузка
+--  При падении Toy/NPC: ПРОСТО РЕСЕТ (Health = 0) → респавн → перезапуск
 --  AutoAttack: читаем CenterNotification.AutoAttackState.Visible,
 --              при OFF кликаем TopbarStandard...ClickRegion
 -- ============================================================
@@ -13,7 +13,7 @@ local UIS         = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
 local Teleport    = game:GetService("TeleportService")
 
--- === ЖДЁМ LocalPlayer (важно после queue_on_teleport) ===
+-- === ЖДЁМ LocalPlayer ===
 local player = Players.LocalPlayer
 if not player then
     print("[Init] LocalPlayer не готов — жду...")
@@ -38,10 +38,6 @@ print(("[Init] PlaceId=%d | режим: %s")
 -- === ССЫЛКА НА СЕБЯ ===
 local LOADER_URL  = "https://raw.githubusercontent.com/jmiyazaki32-blip/scripts/refs/heads/main/as.lua"
 local LOADER_CODE = ""
-
--- === VIP-СЕРВЕР ===
-local VIP_ACCESS_CODE = "1cef346df6d76d4a8f9aad862a64b240"
-local VIP_SERVER_ID   = "" -- опционально: PrivateServerId
 
 -- === НАСТРОЙКИ ДАНЖА ===
 local HEIGHT_ABOVE   = 7
@@ -79,6 +75,9 @@ local NPC_START_GRACE     = 15.0
 local LOAD_TIMEOUT       = 60
 local LOAD_STARTUP_DELAY = 2.0
 
+local RESTART_RESPAWN_TIMEOUT = 15.0   -- сколько ждать респавна после Health = 0
+local RESTART_POST_WAIT       = 1.5    -- пауза после респавна перед start()
+
 -- === НАСТРОЙКИ ANIMAL SIM ===
 local DUNGEON_POS          = Vector3.new(-141, 644, 456)
 local DUNGEON_WALK_TIMEOUT = 20.0
@@ -107,38 +106,6 @@ local function getNPC() return workspace:FindFirstChild("NPC") end
 -- ============================================================
 --  ОБЩИЕ ХЕЛПЕРЫ
 -- ============================================================
-local function buildLoaderString()
-    if LOADER_URL ~= "" then
-        return string.format('loadstring(game:HttpGet("%s"))()', LOADER_URL)
-    end
-    if LOADER_CODE ~= "" then return LOADER_CODE end
-    return nil
-end
-
-local function setupQueueOnTeleport()
-    local loaderStr = buildLoaderString()
-    if not loaderStr then
-        warn("[Queue] LOADER_URL/LOADER_CODE пуст — автозагрузка недоступна")
-        return false
-    end
-    local queued = false
-    if type(queue_on_teleport) == "function" then
-        pcall(function() queue_on_teleport(loaderStr); queued = true end)
-    end
-    if not queued and syn and type(syn.queue_on_teleport) == "function" then
-        pcall(function() syn.queue_on_teleport(loaderStr); queued = true end)
-    end
-    if not queued and fluxus and type(fluxus.queue_on_teleport) == "function" then
-        pcall(function() fluxus.queue_on_teleport(loaderStr); queued = true end)
-    end
-    if queued then
-        print("[Queue] Автозагрузка поставлена в очередь")
-    else
-        warn("[Queue] queue_on_teleport недоступен")
-    end
-    return queued
-end
-
 local function clickGuiButton(btn)
     if not btn then return false end
     local ok = pcall(function()
@@ -398,7 +365,7 @@ local function pickupLoop()
     end
 end
 
--- === АВТО-АТАКА (правильная логика) ===
+-- === АВТО-АТАКА ===
 local function autoLoop()
     local nextCheck   = 0
     local lastClickAt = 0
@@ -425,7 +392,7 @@ local function autoLoop()
                 if not autoIsOn and (tick() - lastClickAt) > 0.8 then
                     local btn = getAutoAttackButton()
                     if btn then
-                        print("[Auto] AutoAttackState OFF — жму Topbar ClickRegion для включения")
+                        print("[Auto] AutoAttackState OFF — жму Topbar ClickRegion")
                         clickGuiButton(btn)
                         lastClickAt = tick()
                         task.wait(0.4)
@@ -489,79 +456,46 @@ local function start()
 end
 
 -- ============================================================
---  ДАНЖ: RESET → TELEPORT на VIP
+--  ДАНЖ: RESET (без телепорта) → респавн → перезапуск
 -- ============================================================
-local function doVipTeleport()
-    local placeId = game.PlaceId
-    print("[VipTeleport] Пробую VIP-телепорт...")
-
-    -- 1) ReservedServerAccessCode
-    local ok = pcall(function()
-        local options = Instance.new("TeleportOptions")
-        options.ReservedServerAccessCode = VIP_ACCESS_CODE
-        Teleport:TeleportAsync(placeId, { player }, options)
-    end)
-    if ok then
-        print("[VipTeleport] TeleportAsync с ReservedServerAccessCode запущен")
-        task.wait(1)
-        return true
-    end
-    warn("[VipTeleport] ReservedServerAccessCode не сработал")
-
-    -- 2) VipServerId
-    if VIP_SERVER_ID ~= "" then
-        local ok2 = pcall(function()
-            local options = Instance.new("TeleportOptions")
-            options.VipServerId = VIP_SERVER_ID
-            Teleport:TeleportAsync(placeId, { player }, options)
-        end)
-        if ok2 then
-            print("[VipTeleport] TeleportAsync с VipServerId запущен")
-            task.wait(1)
-            return true
-        end
-        warn("[VipTeleport] VipServerId не сработал")
-    end
-
-    -- 3) Fallback через JobId
-    local ok3 = pcall(function()
-        Teleport:TeleportToPlaceInstance(placeId, game.JobId, player)
-    end)
-    if ok3 then
-        print("[VipTeleport] Fallback TeleportToPlaceInstance(game.JobId) запущен")
-        task.wait(1)
-        return true
-    end
-
-    -- 4) Последний fallback
-    pcall(function()
-        Teleport:Teleport(placeId, player)
-    end)
-    print("[VipTeleport] Последний fallback Teleport запущен")
-    return false
-end
-
 local function fullRestartCycle(reason)
     if state.rejoining then return false end
     state.rejoining = true
     print(("[Restart] %s"):format(reason or "manual"))
     pcall(stop)
 
-    setupQueueOnTeleport()
-
-    local char = player.Character
-    local hum  = char and char:FindFirstChildOfClass("Humanoid")
-    if hum then
-        print("[Restart] Сброс персонажа")
-        hum.Health = 0
-        local t0 = tick()
-        while player.Character == char and (tick() - t0) < 8 do task.wait(0.2) end
-        task.wait(1)
+    local oldChar = player.Character
+    local hum = oldChar and oldChar:FindFirstChildOfClass("Humanoid")
+    if not hum then
+        warn("[Restart] Humanoid не найден — нечего ресетать")
+        state.rejoining = false
+        return false
     end
 
-    doVipTeleport()
+    print("[Restart] Сброс персонажа (Health = 0)")
+    hum.Health = 0
 
-    task.delay(15, function() state.rejoining = false end)
+    -- Ждём респавна
+    local t0 = tick()
+    while player.Character == oldChar and (tick() - t0) < RESTART_RESPAWN_TIMEOUT do
+        task.wait(0.2)
+    end
+
+    if player.Character == oldChar then
+        warn(("[Restart] Респавн не произошёл за %.1fс — буду повторять"):format(RESTART_RESPAWN_TIMEOUT))
+        state.rejoining = false
+        return false
+    end
+
+    print("[Restart] Персонаж респавнился, жду готовности...")
+    if not player.Character:FindFirstChild("HumanoidRootPart") then
+        player.Character:WaitForChild("HumanoidRootPart", 10)
+    end
+    task.wait(RESTART_POST_WAIT)
+
+    state.rejoining = false
+    print("[Restart] Перезапуск ховера")
+    start()
     return true
 end
 
@@ -678,8 +612,6 @@ local function runAnimalSimMode()
         waitForFullLoad()
         task.wait(ANIMAL_SIM_POST_WAIT)
 
-        setupQueueOnTeleport()
-
         walkToPoint(DUNGEON_POS, DUNGEON_WALK_TIMEOUT)
 
         task.wait(0.5)
@@ -727,15 +659,10 @@ local function runDungeonMode()
         end
     end))
 
-    table.insert(state.conns, player.CharacterAdded:Connect(function()
-        -- при респавне авто-атаку надо заново активировать,
-        -- индикатор сам покажет OFF → autoLoop кликнет Topbar
-    end))
-
     task.spawn(function()
         waitForFullLoad()
         if state.rejoining then
-            print("[Load] Реджоин активен — пропуск автостарта")
+            print("[Load] Рестарт активен — пропуск автостарта")
             return
         end
         print("[Init] Запуск мониторов и ховера")
@@ -750,8 +677,7 @@ getgenv().HoverToggle = {
     stop = stop,
     restart = fullRestartCycle,
     state = state,
-    isAnimalSim = IS_ANIMAL_SIM,
-    doVipTeleport = doVipTeleport
+    isAnimalSim = IS_ANIMAL_SIM
 }
 
 -- ============================================================
