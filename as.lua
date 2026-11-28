@@ -6,7 +6,8 @@
 --  Pickup_Weapon → телепорт к оружию → назад, НЕЗАВИСИМО ОТ HP.
 --  Fireball в бэкпаке → берёт в руки → нажимает AutoAttack.
 --  ЖДЁТ ПОЛНОЙ ЗАГРУЗКИ ИГРЫ перед стартом.
---  Toy пропал из WaveBar.TextLabel → перезаход + автозагрузка + АВТОСТАРТ.
+--  Toy пропал → реджоин + автозагрузка + АВТОСТАРТ.
+--  Надёжный реджоин: не выходит из монитора при неудаче, повторяет.
 --  K — вкл/выкл | J — ручной реджоин | R — сброс цели | N — сброс Auto
 -- ============================================================
 
@@ -52,10 +53,13 @@ local TOY_MONITOR_ENABLED = true
 local TOY_PLAYER_NAME     = "1thAprilJoke"
 local TOY_STRING          = "Toy"
 local TOY_CHECK_DELAY     = 0.5
+local TOY_LABEL_NIL_GRACE = 5.0    -- сколько ждать, если label пропал полностью
+local REJOIN_RETRY_COOLDOWN = 5.0  -- пауза между попытками реджоина
+local REJOIN_RESET_TIMEOUT  = 15.0 -- если за это время не выкинуло — сброс и повтор
 
 -- === ЗАГРУЗКА ===
-local LOAD_TIMEOUT       = 60      -- максимум секунд на загрузку игры
-local LOAD_STARTUP_DELAY = 1.0     -- доп. пауза после загрузки (для GUI/ремонтов)
+local LOAD_TIMEOUT       = 60
+local LOAD_STARTUP_DELAY = 1.0
 
 -- === STATE ===
 local state = getgenv().HoverTargetState
@@ -148,19 +152,15 @@ local function getPickupHitbox(pickupName)
 end
 
 -- ============================================================
---  ЖДЁМ ПОЛНОЙ ЗАГРУЗКИ ИГРЫ
+--  ЖДЁМ ПОЛНОЙ ЗАГРУЗКИ
 -- ============================================================
 local function waitForFullLoad()
     local t0 = tick()
     print("[Load] Жду загрузки игры...")
 
-    -- 1) game:IsLoaded()
     if not game:IsLoaded() then
         local done = false
-        task.spawn(function()
-            game.Loaded:Wait()
-            done = true
-        end)
+        task.spawn(function() game.Loaded:Wait(); done = true end)
         while not done do
             if (tick() - t0) > LOAD_TIMEOUT then
                 warn("[Load] Таймаут ожидания game.Loaded")
@@ -171,27 +171,24 @@ local function waitForFullLoad()
     end
     print("[Load] Игра загружена (IsLoaded).")
 
-    -- 2) Ждём персонажа
     if not player.Character then
         print("[Load] Жду появления персонажа...")
         player.CharacterAdded:Wait()
     end
     print("[Load] Персонаж есть:", player.Character and player.Character.Name)
 
-    -- 3) Ждём HumanoidRootPart (модель персонажа может прогружаться)
     if player.Character and not player.Character:FindFirstChild("HumanoidRootPart") then
         print("[Load] Жду HumanoidRootPart...")
         player.Character:WaitForChild("HumanoidRootPart", 30)
     end
     print("[Load] HumanoidRootPart на месте.")
 
-    -- 4) Небольшая пауза, чтобы GUI / NPC успели прогрузиться
     task.wait(LOAD_STARTUP_DELAY)
     print("[Load] Полная загрузка завершена.")
 end
 
 -- ============================================================
---  ПОИСК И ЭКИПИРОВКА FIREBALL
+--  FIREBALL
 -- ============================================================
 local function findFireballTool()
     local char = player.Character
@@ -441,11 +438,23 @@ local function buildLoaderString()
     return nil
 end
 
+-- Слушаем событие провала телепорта, чтобы сбросить флаг
+pcall(function()
+    Teleport.TeleportInitFailed:Connect(function(plr, errCode, msg)
+        if plr == player then
+            warn(("[Rejoin] TeleportInitFailed: %s — %s")
+                :format(tostring(errCode), tostring(msg)))
+            state.rejoining = false
+        end
+    end)
+end)
+
 local function doRejoin(reason)
-    if state.rejoining then return end
+    if state.rejoining then return false end
     state.rejoining = true
     print(("[Rejoin] Причина: %s — перезаходим..."):format(reason or "manual"))
     pcall(stop)
+
     local loaderStr = buildLoaderString()
     if loaderStr then
         local queued = false
@@ -458,21 +467,42 @@ local function doRejoin(reason)
         if not queued and fluxus and type(fluxus.queue_on_teleport) == "function" then
             pcall(function() fluxus.queue_on_teleport(loaderStr); queued = true end)
         end
-        if queued then print("[Rejoin] Автозагрузка поставлена в очередь.")
-        else warn("[Rejoin] queue_on_teleport недоступен — скрипт НЕ загрузится сам.") end
+        if queued then print("[Rejoin] Автозагрузка в очереди.")
+        else warn("[Rejoin] queue_on_teleport недоступен — скрипт не загрузится сам.") end
     else
-        warn("[Rejoin] LOADER_URL / LOADER_CODE не задан — скрипт НЕ загрузится сам.")
+        warn("[Rejoin] LOADER_URL / LOADER_CODE не задан.")
     end
+
     task.wait(0.5)
+
+    -- Пробуем разные методы реджоина
     local ok = pcall(function() Teleport:Teleport(game.PlaceId, player) end)
     if not ok then
-        pcall(function() Teleport:TeleportToPlaceInstance(game.PlaceId, game.JobId, player) end)
+        print("[Rejoin] Teleport не сработал, пробую TeleportToPlaceInstance...")
+        ok = pcall(function()
+            Teleport:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
+        end)
     end
-    task.delay(10, function() state.rejoining = false end)
+    if not ok then
+        print("[Rejoin] TeleportToPlaceInstance тоже не сработал, пробую TeleportAsync...")
+        pcall(function()
+            Teleport:TeleportAsync(game.PlaceId, { player })
+        end)
+    end
+
+    -- Страховка: если через N секунд всё ещё здесь — сбрасываем флаг и монитор попробует снова
+    task.delay(REJOIN_RESET_TIMEOUT, function()
+        if state.rejoining then
+            warn("[Rejoin] Прошло " .. REJOIN_RESET_TIMEOUT .. "с — телепорт не удался. Сброс для повтора.")
+            state.rejoining = false
+        end
+    end)
+
+    return true
 end
 
 -- ============================================================
---  МОНИТОР TOY
+--  МОНИТОР TOY (не выходит из цикла, повторяет при неудаче)
 -- ============================================================
 local function getToyLabel()
     local p = Players:FindFirstChild(TOY_PLAYER_NAME)
@@ -487,16 +517,48 @@ local function getToyLabel()
 end
 
 local function toyMonitor()
+    local labelNilSince = 0
+    local lastAttempt   = 0
+
     while true do
-        if TOY_MONITOR_ENABLED and not state.rejoining then
+        if TOY_MONITOR_ENABLED then
             local label = getToyLabel()
-            if label then
-                local text = label.Text or ""
-                if string.find(text, TOY_STRING, 1, true) then
+
+            if not label then
+                -- Label вообще отсутствует (GUI грузится/удалён).
+                -- Дам ему "появиться обратно" grace-период, иначе ложный реджоин.
+                if labelNilSince == 0 then labelNilSince = tick() end
+                if state.toySeen
+                   and (tick() - labelNilSince) > TOY_LABEL_NIL_GRACE
+                   and not state.rejoining
+                   and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
+                    lastAttempt = tick()
+                    print("[Toy] Label пропал более чем на " .. TOY_LABEL_NIL_GRACE .. "с — реджоин")
+                    doRejoin("Toy label пропал")
+                end
+            else
+                labelNilSince = 0
+                local text = ""
+                pcall(function() text = label.Text or "" end)
+                local hasToy = string.find(text, TOY_STRING, 1, true) ~= nil
+
+                if hasToy then
+                    if not state.toySeen then
+                        print("[Toy] Toy появился в WaveBar")
+                    end
                     state.toySeen = true
                 elseif state.toySeen then
-                    doRejoin("Toy пропал из WaveBar")
-                    return
+                    -- Toy был, теперь нет
+                    if not state.rejoining
+                       and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
+                        lastAttempt = tick()
+                        local started = doRejoin("Toy пропал из WaveBar")
+                        if not started then
+                            print("[Toy] Реджоин уже идёт, жду...")
+                        end
+                        -- ВАЖНО: НЕ выходим из цикла — если телепорт упадёт,
+                        -- после REJOIN_RESET_TIMEOUT повторим попытку
+                    end
                 end
             end
         end
@@ -534,17 +596,14 @@ end))
 getgenv().HoverToggle = { start = start, stop = stop, toggle = toggle, rejoin = doRejoin, state = state }
 
 -- ============================================================
---  АВТОСТАРТ (после полной загрузки игры)
+--  АВТОСТАРТ
 -- ============================================================
 task.spawn(function()
     waitForFullLoad()
-
-    -- Защита: если во время загрузки игрок уже в реджоине, не стартуем
     if state.rejoining then
         print("[Load] Реджоин в процессе — пропускаю автостарт.")
         return
     end
-
     print("[Init] Запускаю toyMonitor и ховер...")
     task.spawn(toyMonitor)
     start()
