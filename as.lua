@@ -6,7 +6,7 @@
 --  Pickup_Weapon → телепорт к оружию → назад, НЕЗАВИСИМО ОТ HP.
 --  Fireball в бэкпаке → берёт в руки → нажимает AutoAttack.
 --  ЖДЁТ ПОЛНОЙ ЗАГРУЗКИ ИГРЫ перед стартом.
---  Toy пропал → реджоин + автозагрузка + АВТОСТАРТ.
+--  Toy пропал → ждём 2 секунды (вдруг вернётся) → реджоин.
 --  Надёжный реджоин: не выходит из монитора при неудаче, повторяет.
 --  K — вкл/выкл | J — ручной реджоин | R — сброс цели | N — сброс Auto
 -- ============================================================
@@ -53,7 +53,8 @@ local TOY_MONITOR_ENABLED = true
 local TOY_PLAYER_NAME     = "1thAprilJoke"
 local TOY_STRING          = "Toy"
 local TOY_CHECK_DELAY     = 0.5
-local TOY_LABEL_NIL_GRACE = 5.0    -- сколько ждать, если label пропал полностью
+local TOY_GONE_DELAY      = 2.0    -- ждём 2с после пропажи Toy перед реджоином
+local TOY_LABEL_NIL_GRACE = 5.0    -- grace если label пропал полностью
 local REJOIN_RETRY_COOLDOWN = 5.0  -- пауза между попытками реджоина
 local REJOIN_RESET_TIMEOUT  = 15.0 -- если за это время не выкинуло — сброс и повтор
 
@@ -438,7 +439,6 @@ local function buildLoaderString()
     return nil
 end
 
--- Слушаем событие провала телепорта, чтобы сбросить флаг
 pcall(function()
     Teleport.TeleportInitFailed:Connect(function(plr, errCode, msg)
         if plr == player then
@@ -475,7 +475,6 @@ local function doRejoin(reason)
 
     task.wait(0.5)
 
-    -- Пробуем разные методы реджоина
     local ok = pcall(function() Teleport:Teleport(game.PlaceId, player) end)
     if not ok then
         print("[Rejoin] Teleport не сработал, пробую TeleportToPlaceInstance...")
@@ -490,7 +489,6 @@ local function doRejoin(reason)
         end)
     end
 
-    -- Страховка: если через N секунд всё ещё здесь — сбрасываем флаг и монитор попробует снова
     task.delay(REJOIN_RESET_TIMEOUT, function()
         if state.rejoining then
             warn("[Rejoin] Прошло " .. REJOIN_RESET_TIMEOUT .. "с — телепорт не удался. Сброс для повтора.")
@@ -502,7 +500,7 @@ local function doRejoin(reason)
 end
 
 -- ============================================================
---  МОНИТОР TOY (не выходит из цикла, повторяет при неудаче)
+--  МОНИТОР TOY (с задержкой 2с после пропажи)
 -- ============================================================
 local function getToyLabel()
     local p = Players:FindFirstChild(TOY_PLAYER_NAME)
@@ -518,6 +516,7 @@ end
 
 local function toyMonitor()
     local labelNilSince = 0
+    local toyGoneSince  = 0     -- момент, когда Toy пропал из существующего label
     local lastAttempt   = 0
 
     while true do
@@ -525,9 +524,8 @@ local function toyMonitor()
             local label = getToyLabel()
 
             if not label then
-                -- Label вообще отсутствует (GUI грузится/удалён).
-                -- Дам ему "появиться обратно" grace-период, иначе ложный реджоин.
                 if labelNilSince == 0 then labelNilSince = tick() end
+                -- Label отсутствует давно — считаем, что Toy тоже ушёл
                 if state.toySeen
                    and (tick() - labelNilSince) > TOY_LABEL_NIL_GRACE
                    and not state.rejoining
@@ -546,18 +544,27 @@ local function toyMonitor()
                     if not state.toySeen then
                         print("[Toy] Toy появился в WaveBar")
                     end
+                    -- Toy вернулся / ещё здесь — сбрасываем таймер пропажи
+                    if toyGoneSince ~= 0 then
+                        print("[Toy] Toy вернулся — таймер реджоина сброшен")
+                        toyGoneSince = 0
+                    end
                     state.toySeen = true
+
                 elseif state.toySeen then
-                    -- Toy был, теперь нет
-                    if not state.rejoining
+                    -- Toy был, теперь нет: стартуем 2-секундный таймер
+                    if toyGoneSince == 0 then
+                        toyGoneSince = tick()
+                        print("[Toy] Toy пропал — жду " .. TOY_GONE_DELAY .. "с перед реджоином...")
+                    end
+
+                    local goneFor = tick() - toyGoneSince
+                    if goneFor >= TOY_GONE_DELAY
+                       and not state.rejoining
                        and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
                         lastAttempt = tick()
-                        local started = doRejoin("Toy пропал из WaveBar")
-                        if not started then
-                            print("[Toy] Реджоин уже идёт, жду...")
-                        end
-                        -- ВАЖНО: НЕ выходим из цикла — если телепорт упадёт,
-                        -- после REJOIN_RESET_TIMEOUT повторим попытку
+                        print(("[Toy] Toy не вернулся за %.1fс — реджоин"):format(goneFor))
+                        doRejoin("Toy пропал из WaveBar (после задержки)")
                     end
                 end
             end
