@@ -4,9 +4,10 @@
 --  Новая цель = та, у кого БОЛЬШЕ ВСЕГО HP.
 --  НИЗКОЕ HP → телепорт к зелью → назад.
 --  Pickup_Weapon → телепорт к оружию → назад, НЕЗАВИСИМО ОТ HP.
---  Fireball в бэкпаке → берёт в руки и включает AutoAttack.
+--  Fireball в бэкпаке → берёт в руки → нажимает AutoAttack.
+--  ЖДЁТ ПОЛНОЙ ЗАГРУЗКИ ИГРЫ перед стартом.
 --  Toy пропал из WaveBar.TextLabel → перезаход + автозагрузка + АВТОСТАРТ.
---  K — вкл/выкл | J — ручной реджоин | R — сброс цели | N — сбросить Auto-клик
+--  K — вкл/выкл | J — ручной реджоин | R — сброс цели | N — сброс Auto
 -- ============================================================
 
 local Players     = game:GetService("Players")
@@ -44,13 +45,17 @@ local WEAPON_OFFSET_Y  = 3
 -- === FIREBALL / AUTOATTACK ===
 local FIREBALL_ENABLED     = true
 local FIREBALL_NAME        = "Fireball"
-local FIREBALL_EQUIP_RETRY = 0.2         -- как часто проверять, в руках ли фаерболл
+local FIREBALL_EQUIP_RETRY = 0.2
 
 -- === TOY-МОНИТОР ===
 local TOY_MONITOR_ENABLED = true
 local TOY_PLAYER_NAME     = "1thAprilJoke"
 local TOY_STRING          = "Toy"
 local TOY_CHECK_DELAY     = 0.5
+
+-- === ЗАГРУЗКА ===
+local LOAD_TIMEOUT       = 60      -- максимум секунд на загрузку игры
+local LOAD_STARTUP_DELAY = 1.0     -- доп. пауза после загрузки (для GUI/ремонтов)
 
 -- === STATE ===
 local state = getgenv().HoverTargetState
@@ -143,6 +148,49 @@ local function getPickupHitbox(pickupName)
 end
 
 -- ============================================================
+--  ЖДЁМ ПОЛНОЙ ЗАГРУЗКИ ИГРЫ
+-- ============================================================
+local function waitForFullLoad()
+    local t0 = tick()
+    print("[Load] Жду загрузки игры...")
+
+    -- 1) game:IsLoaded()
+    if not game:IsLoaded() then
+        local done = false
+        task.spawn(function()
+            game.Loaded:Wait()
+            done = true
+        end)
+        while not done do
+            if (tick() - t0) > LOAD_TIMEOUT then
+                warn("[Load] Таймаут ожидания game.Loaded")
+                break
+            end
+            task.wait(0.2)
+        end
+    end
+    print("[Load] Игра загружена (IsLoaded).")
+
+    -- 2) Ждём персонажа
+    if not player.Character then
+        print("[Load] Жду появления персонажа...")
+        player.CharacterAdded:Wait()
+    end
+    print("[Load] Персонаж есть:", player.Character and player.Character.Name)
+
+    -- 3) Ждём HumanoidRootPart (модель персонажа может прогружаться)
+    if player.Character and not player.Character:FindFirstChild("HumanoidRootPart") then
+        print("[Load] Жду HumanoidRootPart...")
+        player.Character:WaitForChild("HumanoidRootPart", 30)
+    end
+    print("[Load] HumanoidRootPart на месте.")
+
+    -- 4) Небольшая пауза, чтобы GUI / NPC успели прогрузиться
+    task.wait(LOAD_STARTUP_DELAY)
+    print("[Load] Полная загрузка завершена.")
+end
+
+-- ============================================================
 --  ПОИСК И ЭКИПИРОВКА FIREBALL
 -- ============================================================
 local function findFireballTool()
@@ -165,20 +213,16 @@ local function findFireballTool()
 end
 
 -- ============================================================
---  ПОИСК И КЛИК AUTOATTACK
+--  AUTOATTACK
 -- ============================================================
 local function getAutoAttackButton()
     local pg = player:FindFirstChild("PlayerGui")
     if not pg then return nil end
-    
-    -- Пытаемся найти напрямую по жесткому пути
     local ok, btn = pcall(function()
         return pg.TopbarStandard.Holders.Left.AutoAttack.IconButton.Menu.IconSpot.ClickRegion
     end)
     if ok and btn then return btn end
-    
-    -- Фолбэк: ищем ClickRegion внутри AutoAttack (на случай смены путей)
-    local aa = pg:FindFirstChild("TopbarStandard", true) 
+    local aa = pg:FindFirstChild("TopbarStandard", true)
     if aa then
         local auto = aa:FindFirstChild("AutoAttack", true)
         if auto then
@@ -189,23 +233,18 @@ local function getAutoAttackButton()
 end
 
 local function clickGuiButton(btn)
-    -- 1) Клик по позиции через VirtualUser (работает даже для Frame-ов)
     local ok = pcall(function()
         local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
         VirtualUser:Button1Down(pos)
         task.wait(0.03)
         VirtualUser:Button1Up(pos)
     end)
-    
-    -- 2) firesignal (если это GuiButton)
     if btn:IsA("GuiButton") then
         if type(firesignal) == "function" then
             pcall(function() firesignal(btn.MouseButton1Click) end)
             pcall(function() firesignal(btn.Activated) end)
         end
     end
-    
-    -- 3) getconnections
     if type(getconnections) == "function" then
         pcall(function()
             for _, c in ipairs(getconnections(btn.InputBegan)) do c:Fire() end
@@ -293,7 +332,6 @@ local function pickupLoop()
     end
 end
 
--- Цикл проверки Fireball и включения AutoAttack
 local function autoLoop()
     local nextCheck = 0
     while state.enabled do
@@ -304,21 +342,16 @@ local function autoLoop()
             local hum  = char and char:FindFirstChildOfClass("Humanoid")
             if hum then
                 local tool, equipped = findFireballTool()
-
-                -- Если фаерболл в бэкпаке, но не в руках — берем
                 if tool and not equipped then
                     pcall(function() hum:EquipTool(tool) end)
-                    task.wait(0.1) -- Ждем экипировки
+                    task.wait(0.1)
                     tool, equipped = findFireballTool()
-                    -- Фолбэк, если EquipTool не сработал
                     if not equipped and tool then
                         pcall(function() tool.Parent = char end)
                         task.wait(0.1)
                         tool, equipped = findFireballTool()
                     end
                 end
-
-                -- Если фаерболл в руках, нажимаем авто-атаку
                 if equipped then
                     if not state.autoClicked then
                         local btn = getAutoAttackButton()
@@ -329,8 +362,6 @@ local function autoLoop()
                         end
                     end
                 else
-                    -- Если фаерболл исчез (например, умер), сбрасываем флаг,
-                    -- чтобы при следующем взятии снова включить авто-атаку
                     if state.autoClicked then
                         state.autoClicked = false
                         print("[Auto] Fireball потерян. Флаг Auto сброшен.")
@@ -495,7 +526,6 @@ table.insert(state.conns, UIS.InputBegan:Connect(function(input, gp)
     end
 end))
 
--- Сброс флага при респавне персонажа
 table.insert(state.conns, player.CharacterAdded:Connect(function()
     state.autoClicked = false
     print("[Auto] Персонаж заспавнился, флаг Auto сброшен.")
@@ -504,7 +534,18 @@ end))
 getgenv().HoverToggle = { start = start, stop = stop, toggle = toggle, rejoin = doRejoin, state = state }
 
 -- ============================================================
---  АВТОСТАРТ
+--  АВТОСТАРТ (после полной загрузки игры)
 -- ============================================================
-task.spawn(toyMonitor)
-start()
+task.spawn(function()
+    waitForFullLoad()
+
+    -- Защита: если во время загрузки игрок уже в реджоине, не стартуем
+    if state.rejoining then
+        print("[Load] Реджоин в процессе — пропускаю автостарт.")
+        return
+    end
+
+    print("[Init] Запускаю toyMonitor и ховер...")
+    task.spawn(toyMonitor)
+    start()
+end)
