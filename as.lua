@@ -6,7 +6,8 @@
 --  Pickup_Weapon → телепорт к оружию → назад, НЕЗАВИСИМО ОТ HP.
 --  Fireball в бэкпаке → берёт в руки → нажимает AutoAttack.
 --  ЖДЁТ ПОЛНОЙ ЗАГРУЗКИ (2с) перед стартом.
---  Toy пропал → ТУРБО-перепроверка 0.15с × 2с → если не вернулся, реджоин.
+--  Toy пропал → турбо-перепроверка 2с → если не вернулся, реджоин.
+--  NPC отсутствует > NPC_GONE_DELAY → реджоин.
 --  K — вкл/выкл | J — ручной реджоин | R — сброс цели | N — сброс Auto
 -- ============================================================
 
@@ -51,16 +52,22 @@ local FIREBALL_EQUIP_RETRY = 0.2
 local TOY_MONITOR_ENABLED = true
 local TOY_PLAYER_NAME     = "1thAprilJoke"
 local TOY_STRING          = "Toy"
-local TOY_CHECK_DELAY     = 0.5    -- обычная частота проверки
-local TOY_RECHECK_DELAY   = 0.15   -- турбо-частота, когда Toy пропал
-local TOY_GONE_DELAY      = 2.0    -- сколько Toy должен отсутствовать
-local TOY_LABEL_NIL_GRACE = 5.0    -- grace для полностью отсутствующего label
+local TOY_CHECK_DELAY     = 0.5
+local TOY_RECHECK_DELAY   = 0.15
+local TOY_GONE_DELAY      = 2.0
+local TOY_LABEL_NIL_GRACE = 5.0
 local REJOIN_RETRY_COOLDOWN = 5.0
 local REJOIN_RESET_TIMEOUT  = 15.0
 
+-- === NPC-МОНИТОР ===
+local NPC_MONITOR_ENABLED = true
+local NPC_CHECK_DELAY     = 0.5    -- частота проверки
+local NPC_GONE_DELAY      = 10.0   -- сколько NPC может отсутствовать (сек)
+local NPC_START_GRACE     = 15.0   -- сколько ждать NPC после старта перед тревогой
+
 -- === ЗАГРУЗКА ===
 local LOAD_TIMEOUT       = 60
-local LOAD_STARTUP_DELAY = 2.0    -- ждём 2с после реджоина перед стартом
+local LOAD_STARTUP_DELAY = 2.0
 
 -- === STATE ===
 local state = getgenv().HoverTargetState
@@ -153,7 +160,7 @@ local function getPickupHitbox(pickupName)
 end
 
 -- ============================================================
---  ЖДЁМ ПОЛНОЙ ЗАГРУЗКИ (2с после реджоина)
+--  ЖДЁМ ПОЛНОЙ ЗАГРУЗКИ
 -- ============================================================
 local function waitForFullLoad()
     local t0 = tick()
@@ -499,7 +506,7 @@ local function doRejoin(reason)
 end
 
 -- ============================================================
---  МОНИТОР TOY (турбо-перепроверка 2с)
+--  МОНИТОР TOY
 -- ============================================================
 local function getToyLabel()
     local p = Players:FindFirstChild(TOY_PLAYER_NAME)
@@ -526,7 +533,6 @@ local function toyMonitor()
 
             if not label then
                 if labelNilSince == 0 then labelNilSince = tick() end
-                -- Переключение в турбо-режим, пока Toy считается пропавшим
                 if state.toySeen then sleepFor = TOY_RECHECK_DELAY end
 
                 if state.toySeen
@@ -544,7 +550,6 @@ local function toyMonitor()
                 local hasToy = string.find(text, TOY_STRING, 1, true) ~= nil
 
                 if hasToy then
-                    -- Toy на месте
                     if not state.toySeen then
                         print("[Toy] Toy появился в WaveBar")
                     elseif toyGoneSince ~= 0 then
@@ -554,7 +559,6 @@ local function toyMonitor()
                     toyGoneSince = 0
                     state.toySeen = true
                 elseif state.toySeen then
-                    -- Toy пропал — турбо-перепроверка
                     sleepFor = TOY_RECHECK_DELAY
                     if toyGoneSince == 0 then
                         toyGoneSince = tick()
@@ -575,6 +579,63 @@ local function toyMonitor()
         end
 
         task.wait(sleepFor)
+    end
+end
+
+-- ============================================================
+--  NPC-МОНИТОР
+-- ============================================================
+local function npcMonitor()
+    -- Грациозный период при старте: NPC может ещё не заспавниться
+    local startupStart = tick()
+    local npcGoneSince = 0
+    local lastAttempt  = 0
+    local everSawNpc   = false
+
+    while true do
+        if NPC_MONITOR_ENABLED then
+            local npc = getNPC()
+
+            if npc then
+                if not everSawNpc then
+                    print("[NPC] NPC появился в workspace")
+                    everSawNpc = true
+                elseif npcGoneSince ~= 0 then
+                    local backAfter = tick() - npcGoneSince
+                    print(("[NPC] NPC вернулся через %.2fс — отмена реджоина"):format(backAfter))
+                end
+                npcGoneSince = 0
+            else
+                -- NPC отсутствует
+                if not everSawNpc then
+                    -- Ещё ни разу не видели — ждём NPC_START_GRACE с момента старта
+                    local sinceStart = tick() - startupStart
+                    if sinceStart > NPC_START_GRACE
+                       and not state.rejoining
+                       and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
+                        lastAttempt = tick()
+                        warn(("[NPC] NPC так и не появился за %.1fс — реджоин"):format(sinceStart))
+                        doRejoin("NPC не заспавнился")
+                    end
+                else
+                    -- NPC был, потом пропал
+                    if npcGoneSince == 0 then
+                        npcGoneSince = tick()
+                        print("[NPC] NPC пропал — жду " .. NPC_GONE_DELAY .. "с перед реджоином...")
+                    end
+
+                    local goneFor = tick() - npcGoneSince
+                    if goneFor >= NPC_GONE_DELAY
+                       and not state.rejoining
+                       and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
+                        lastAttempt = tick()
+                        warn(("[NPC] NPC отсутствует %.1fс — реджоин"):format(goneFor))
+                        doRejoin("NPC пропал на длительное время")
+                    end
+                end
+            end
+        end
+        task.wait(NPC_CHECK_DELAY)
     end
 end
 
@@ -608,7 +669,7 @@ end))
 getgenv().HoverToggle = { start = start, stop = stop, toggle = toggle, rejoin = doRejoin, state = state }
 
 -- ============================================================
---  АВТОСТАРТ (после полной загрузки + 2с пауза)
+--  АВТОСТАРТ
 -- ============================================================
 task.spawn(function()
     waitForFullLoad()
@@ -616,7 +677,8 @@ task.spawn(function()
         print("[Load] Реджоин в процессе — пропускаю автостарт.")
         return
     end
-    print("[Init] Запускаю toyMonitor и ховер...")
+    print("[Init] Запускаю toyMonitor, npcMonitor и ховер...")
     task.spawn(toyMonitor)
+    task.spawn(npcMonitor)
     start()
 end)
