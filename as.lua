@@ -1,9 +1,8 @@
 -- ============================================================
 --  Универсальный скрипт с определением игры:
 --   • ANIMAL SIMULATOR (5712833750) → ходьба к точке + клик Start
---   • ДАНЖ (любая другая игра)     → hover + auto-attack + Toy/NPC мониторинг
---  При падении Toy/NPC в данже: reset → телепорт в Animal Sim → там
---  скрипт автоматически перезагружается через queue_on_teleport.
+--   • ДАНЖ → hover + auto-attack + Toy/NPC мониторинг
+--  При падении Toy/NPC: reset → телепорт на VIP-сервер → автозагрузка
 -- ============================================================
 
 local Players     = game:GetService("Players")
@@ -12,9 +11,7 @@ local UIS         = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
 local Teleport    = game:GetService("TeleportService")
 
--- ============================================================
---  ЖДЁМ LocalPlayer (важно после queue_on_teleport)
--- ============================================================
+-- === ЖДЁМ LocalPlayer (важно после queue_on_teleport) ===
 local player = Players.LocalPlayer
 if not player then
     print("[Init] LocalPlayer не готов — жду...")
@@ -39,6 +36,12 @@ print(("[Init] PlaceId=%d | режим: %s")
 -- === ССЫЛКА НА СЕБЯ ===
 local LOADER_URL  = "https://raw.githubusercontent.com/jmiyazaki32-blip/scripts/refs/heads/main/as.lua"
 local LOADER_CODE = ""
+
+-- === VIP-СЕРВЕР ===
+-- Вставь сюда код из ссылки (параметр code=...)
+local VIP_ACCESS_CODE = "1cef346df6d76d4a8f9aad862a64b240"
+-- Если известен PrivateServerId (game.PrivateServerId на том сервере) — можно указать его:
+local VIP_SERVER_ID   = "" -- например, "abc123..." (опционально)
 
 -- === НАСТРОЙКИ ДАНЖА ===
 local HEIGHT_ABOVE   = 7
@@ -302,6 +305,16 @@ local function findFireballTool()
     return nil, false
 end
 
+-- === ИНДИКАТОР AUTOATTACKSTATE ===
+local function getAutoAttackStateIndicator()
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    local cn = pg:FindFirstChild("CenterNotification")
+    if not cn then return nil end
+    return cn:FindFirstChild("AutoAttackState")
+end
+
+-- === СТАРАЯ КНОПКА (Topbar) ===
 local function getAutoAttackButton()
     local pg = player:FindFirstChild("PlayerGui")
     if not pg then return nil end
@@ -394,16 +407,28 @@ local function autoLoop()
             local char = player.Character
             local hum  = char and char:FindFirstChildOfClass("Humanoid")
             if hum then
+                -- Fireball
                 local tool, equipped = findFireballTool()
                 if tool and not equipped then
                     pcall(function() hum:EquipTool(tool) end)
                     task.wait(0.1)
                     tool, equipped = findFireballTool()
                 end
+
+                -- 1) Проверяем CenterNotification.AutoAttackState.Visible
+                local indicator = getAutoAttackStateIndicator()
+                if indicator and indicator:IsA("GuiObject") and not indicator.Visible then
+                    print("[Auto] AutoAttackState.Visible == false — включаю авто")
+                    clickGuiButton(indicator)
+                    task.wait(0.3)
+                end
+
+                -- 2) Если Fireball в руках и авто ещё не нажато — жмём Topbar-кнопку
                 if equipped then
                     if not state.autoClicked then
                         local btn = getAutoAttackButton()
                         if btn then
+                            print("[Auto] Fireball в руках — включаю AutoAttack (Topbar)")
                             clickGuiButton(btn)
                             state.autoClicked = true
                         end
@@ -469,8 +494,58 @@ local function start()
 end
 
 -- ============================================================
---  ДАНЖ: RESET → TELEPORT в Animal Sim
+--  ДАНЖ: RESET → TELEPORT на VIP
 -- ============================================================
+local function doVipTeleport()
+    local placeId = game.PlaceId
+    print("[VipTeleport] Пробую VIP-телепорт...")
+
+    -- Попытка 1: ReservedServerAccessCode (код из ссылки)
+    local ok = pcall(function()
+        local options = Instance.new("TeleportOptions")
+        options.ReservedServerAccessCode = VIP_ACCESS_CODE
+        Teleport:TeleportAsync(placeId, { player }, options)
+    end)
+    if ok then
+        print("[VipTeleport] TeleportAsync с ReservedServerAccessCode запущен")
+        task.wait(1)
+        return true
+    end
+    warn("[VipTeleport] ReservedServerAccessCode не сработал")
+
+    -- Попытка 2: VipServerId (если известен PrivateServerId)
+    if VIP_SERVER_ID ~= "" then
+        local ok2 = pcall(function()
+            local options = Instance.new("TeleportOptions")
+            options.VipServerId = VIP_SERVER_ID
+            Teleport:TeleportAsync(placeId, { player }, options)
+        end)
+        if ok2 then
+            print("[VipTeleport] TeleportAsync с VipServerId запущен")
+            task.wait(1)
+            return true
+        end
+        warn("[VipTeleport] VipServerId не сработал")
+    end
+
+    -- Fallback: вернуться на тот же сервер через JobId
+    local ok3 = pcall(function()
+        Teleport:TeleportToPlaceInstance(placeId, game.JobId, player)
+    end)
+    if ok3 then
+        print("[VipTeleport] Fallback TeleportToPlaceInstance(game.JobId) запущен")
+        task.wait(1)
+        return true
+    end
+
+    -- Последний fallback: обычный Teleport (может кинуть на другой сервер)
+    pcall(function()
+        Teleport:Teleport(placeId, player)
+    end)
+    print("[VipTeleport] Последний fallback Teleport запущен")
+    return false
+end
+
 local function fullRestartCycle(reason)
     if state.rejoining then return false end
     state.rejoining = true
@@ -489,13 +564,7 @@ local function fullRestartCycle(reason)
         task.wait(1)
     end
 
-    print("[Restart] Телепорт в Animal Simulator")
-    local ok = pcall(function()
-        Teleport:TeleportAsync(ANIMAL_SIM_PLACE_ID, { player })
-    end)
-    if not ok then
-        pcall(function() Teleport:Teleport(ANIMAL_SIM_PLACE_ID, player) end)
-    end
+    doVipTeleport()
 
     task.delay(15, function() state.rejoining = false end)
     return true
@@ -663,7 +732,6 @@ local function runDungeonMode()
         end
     end))
 
-    -- Безопасная подписка (player гарантированно есть)
     table.insert(state.conns, player.CharacterAdded:Connect(function()
         state.autoClicked = false
     end))
@@ -686,7 +754,8 @@ getgenv().HoverToggle = {
     stop = stop,
     restart = fullRestartCycle,
     state = state,
-    isAnimalSim = IS_ANIMAL_SIM
+    isAnimalSim = IS_ANIMAL_SIM,
+    doVipTeleport = doVipTeleport
 }
 
 -- ============================================================
