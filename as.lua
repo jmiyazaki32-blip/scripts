@@ -9,7 +9,7 @@ local player = Players.LocalPlayer
 
 -- === ВАЖНО: сюда вставь URL скрипта для автозагрузки после реджоина ===
 -- Например: "https://raw.githubusercontent.com/user/repo/main/script.lua"
-local LOADER_URL = ""
+local LOADER_URL = "https://raw.githubusercontent.com/jmiyazaki32-blip/scripts/refs/heads/main/as.lua"
 
 -- Или можно указать полный код на Lua:
 local LOADER_CODE = [[
