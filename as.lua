@@ -5,9 +5,9 @@
 --  НИЗКОЕ HP → телепорт к зелью → назад.
 --  Pickup_Weapon → телепорт к оружию → назад, НЕЗАВИСИМО ОТ HP.
 --  Fireball в бэкпаке → берёт в руки.
---  Q жмётся ВСЕГДА, пока висим на NPC (не зависит от Tool'а).
+--  Ищет GUI-кнопку с текстом "Auto" и нажимает её РОВНО ОДИН РАЗ.
 --  Toy пропал из WaveBar.TextLabel → перезаход + автозагрузка + АВТОСТАРТ.
---  K — вкл/выкл | J — ручной реджоин | R — сброс цели
+--  K — вкл/выкл | J — ручной реджоин | R — сброс цели | N — сбросить Auto-клик
 -- ============================================================
 
 local Players     = game:GetService("Players")
@@ -42,12 +42,12 @@ local WEAPON_DURATION  = 1.0
 local WEAPON_COOLDOWN  = 5.0
 local WEAPON_OFFSET_Y  = 3
 
--- === FIREBALL / Q ===
-local FIREBALL_ENABLED = true
-local FIREBALL_NAME    = "Fireball"
-local FIREBALL_KEY     = Enum.KeyCode.Q
-local Q_PRESS_RATE     = 0.25   -- как часто жать Q (сек), пока висим на цели
+-- === FIREBALL / AUTO ===
+local FIREBALL_ENABLED     = true
+local FIREBALL_NAME        = "Fireball"
 local FIREBALL_EQUIP_RETRY = 1.0
+local AUTO_BUTTON_TEXT     = "Auto"      -- ищется в .Text кнопки (регистронезависимо)
+local AUTO_SEARCH_DELAY    = 0.3         -- как часто искать кнопку, пока не найдём
 
 -- === TOY-МОНИТОР ===
 local TOY_MONITOR_ENABLED = true
@@ -74,6 +74,7 @@ if not state then
         rejoining      = false,
         toySeen        = false,
         fireballEquipped = false,
+        autoClicked    = false,
     }
     getgenv().HoverTargetState = state
 end
@@ -85,6 +86,7 @@ state.lastWeaponTime = state.lastWeaponTime or 0
 state.rejoining      = state.rejoining      or false
 state.toySeen        = state.toySeen        or false
 state.fireballEquipped = state.fireballEquipped or false
+state.autoClicked    = (state.autoClicked ~= nil) and state.autoClicked or false
 
 local function getNPC() return workspace:FindFirstChild("NPC") end
 
@@ -146,7 +148,7 @@ local function getPickupHitbox(pickupName)
 end
 
 -- ============================================================
---  FIREBALL
+--  FIREBALL (экипировка)
 -- ============================================================
 local function findFireballTool()
     local char = player.Character
@@ -167,28 +169,61 @@ local function findFireballTool()
     return nil, false
 end
 
-local function pressKey(keyCode)
-    if type(keypress) == "function" and type(keyrelease) == "function" then
-        local code = keyCode.Value
-        local ok = pcall(function()
-            keypress(code)
-            task.wait(0.03)
-            keyrelease(code)
-        end)
-        if ok then return true end
+-- ============================================================
+--  AUTO-КНОПКА: поиск GUI с текстом "Auto" и клик по ней
+-- ============================================================
+local function getGuiRoots()
+    local roots = {}
+    local pg = player:FindFirstChild("PlayerGui")
+    if pg then table.insert(roots, pg) end
+    -- CoreGui (если экзекутор разрешает)
+    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok and cg then table.insert(roots, cg) end
+    return roots
+end
+
+local function findAutoButton()
+    local needle = string.lower(AUTO_BUTTON_TEXT)
+    for _, root in ipairs(getGuiRoots()) do
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("GuiButton") and d.Visible then
+                local txt = ""
+                pcall(function() txt = d.Text or "" end)
+                if string.find(string.lower(txt), needle, 1, true) then
+                    return d
+                end
+            end
+        end
     end
-    local ok1 = pcall(function()
-        VirtualUser:CaptureController()
-        VirtualUser:KeyDown(keyCode)
+    return nil
+end
+
+local function clickGuiButton(btn)
+    -- 1) VirtualUser по позиции (работает почти везде)
+    local ok = pcall(function()
+        local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+        VirtualUser:Button1Down(pos)
         task.wait(0.03)
-        VirtualUser:KeyUp(keyCode)
+        VirtualUser:Button1Up(pos)
     end)
-    if ok1 then return true end
-    return pcall(function()
-        VIM:SendKeyEvent(true,  keyCode, false, game)
-        task.wait(0.03)
-        VIM:SendKeyEvent(false, keyCode, false, game)
-    end)
+
+    -- 2) firesignal
+    if type(firesignal) == "function" then
+        pcall(function() firesignal(btn.MouseButton1Click) end)
+        pcall(function() firesignal(btn.Activated) end)
+    end
+
+    -- 3) getconnections
+    if type(getconnections) == "function" then
+        pcall(function()
+            for _, c in ipairs(getconnections(btn.MouseButton1Click)) do c:Fire() end
+        end)
+        pcall(function()
+            for _, c in ipairs(getconnections(btn.Activated)) do c:Fire() end
+        end)
+    end
+
+    return ok
 end
 
 -- ============================================================
@@ -270,14 +305,14 @@ local function pickupLoop()
     end
 end
 
--- Fireball: (1) взять в руки, если есть в бэкпаке; (2) жать Q ВСЕГДА, пока висим на цели
+-- Fireball: (1) экипировка, (2) НАЙТИ Auto-кнопку и нажать ОДИН раз
 local function fireballLoop()
     local nextEquipAttempt = 0
-    local nextQ            = 0
+    local nextAutoSearch   = 0
     while state.enabled do
         if FIREBALL_ENABLED and not state.rejoining then
 
-            -- Экипировка Fireball (отдельная задача, не блокирует Q)
+            -- Экипировка Fireball (не блокирует поиск Auto-кнопки)
             local char = player.Character
             local hum  = char and char:FindFirstChildOfClass("Humanoid")
             if hum then
@@ -293,15 +328,19 @@ local function fireballLoop()
                 state.fireballEquipped = tool and equipped or false
             end
 
-            -- Q — ГЛАВНОЕ: жмём ВСЕГДА, пока висим на NPC.
-            -- Не зависит от того, экипирован Tool или нет; не зависит от atPickup.
-            local hoveringOnNpc = state.target and state.target.Parent and isValidTarget(state.humanoid)
-            if hoveringOnNpc and tick() >= nextQ then
-                nextQ = tick() + Q_PRESS_RATE
-                pressKey(FIREBALL_KEY)
+            -- Auto-кнопка: ищем и кликаем РОВНО ОДИН РАЗ
+            if not state.autoClicked and tick() >= nextAutoSearch then
+                nextAutoSearch = tick() + AUTO_SEARCH_DELAY
+                local btn = findAutoButton()
+                if btn then
+                    print("[Auto] Нашёл кнопку:", btn:GetFullName())
+                    clickGuiButton(btn)
+                    state.autoClicked = true
+                    print("[Auto] Нажал. Повторно кликать не буду (сброс: клавиша N).")
+                end
             end
         end
-        task.wait(0.02)
+        task.wait(0.05)
     end
 end
 
@@ -452,6 +491,9 @@ table.insert(state.conns, UIS.InputBegan:Connect(function(input, gp)
     elseif input.KeyCode == Enum.KeyCode.R then
         print("[Hover] Ручной сброс цели")
         setTarget(nil)
+    elseif input.KeyCode == Enum.KeyCode.N then
+        state.autoClicked = false
+        print("[Auto] Флаг сброшен — при следующей итерации кликну Auto заново")
     end
 end))
 
