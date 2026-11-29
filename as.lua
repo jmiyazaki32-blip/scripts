@@ -1,6 +1,6 @@
 -- ============================================================
 --  Универсальный скрипт с определением игры:
---   • ANIMAL SIMULATOR → ходьба к точке + клик Start
+--   • ANIMAL SIMULATOR → ходьба к точке + клик Start (1 раз, 1 метод)
 --   • ДАНЖ → hover + auto-attack + Wave/NPC/Traffic мониторинг
 --  Триггеры ресета:
 --   • Toy пропал из WaveBar (или label исчез > 5с)
@@ -77,8 +77,8 @@ local NPC_START_GRACE     = 15.0
 -- === МОНИТОР TRAFFIC SWITCHES ===
 local TRAFFIC_MONITOR_ENABLED = true
 local TRAFFIC_STRING          = "Turn on the traffic switches"
-local TRAFFIC_CHECK_DELAY     = 1.0    -- 1с (поиск по всему GUI)
-local TRAFFIC_COOLDOWN        = 5.0    -- после рестарта не ищем N сек
+local TRAFFIC_CHECK_DELAY     = 1.0
+local TRAFFIC_COOLDOWN        = 5.0
 
 local LOAD_TIMEOUT       = 60
 local LOAD_STARTUP_DELAY = 2.0
@@ -142,29 +142,15 @@ local function setupQueueOnTeleport()
     return queued
 end
 
+-- ТОЛЬКО VirtualUser — один физический клик по центру кнопки
 local function clickGuiButton(btn)
     if not btn then return false end
-    local ok = pcall(function()
+    return pcall(function()
         local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
         VirtualUser:Button1Down(pos)
         task.wait(0.03)
         VirtualUser:Button1Up(pos)
     end)
-    if btn:IsA("GuiButton") then
-        if type(firesignal) == "function" then
-            pcall(function() firesignal(btn.MouseButton1Click) end)
-            pcall(function() firesignal(btn.Activated) end)
-        end
-    end
-    if type(getconnections) == "function" then
-        pcall(function()
-            for _, c in ipairs(getconnections(btn.InputBegan)) do c:Fire() end
-        end)
-        pcall(function()
-            for _, c in ipairs(getconnections(btn.MouseButton1Click)) do c:Fire() end
-        end)
-    end
-    return ok
 end
 
 local function clickCenter()
@@ -615,19 +601,15 @@ end
 -- ============================================================
 --  ДАНЖ: МОНИТОР "Turn on the traffic switches"
 -- ============================================================
--- Ищем фразу во ВСЕХ GuiObject в PlayerGui (по .Text или .Name)
 local function findTrafficText()
     local pg = player:FindFirstChild("PlayerGui")
     if not pg then return nil end
-
     for _, d in ipairs(pg:GetDescendants()) do
         if d:IsA("GuiObject") then
-            -- Проверяем .Text (если свойство есть)
             local ok, txt = pcall(function() return d.Text end)
             if ok and type(txt) == "string" and string.find(txt, TRAFFIC_STRING, 1, true) then
                 return d
             end
-            -- Проверяем .Name (редко, но бывает)
             if string.find(d.Name, TRAFFIC_STRING, 1, true) then
                 return d
             end
@@ -655,7 +637,7 @@ local function trafficMonitor()
 end
 
 -- ============================================================
---  ANIMAL SIM: ХОДЬБА + START
+--  ANIMAL SIM: ХОДЬБА + START (1 КЛИК, 1 МЕТОД)
 -- ============================================================
 local function runAnimalSimMode()
     print("[AnimalSim] Режим Animal Simulator")
@@ -665,6 +647,7 @@ local function runAnimalSimMode()
         setupQueueOnTeleport()
         walkToPoint(DUNGEON_POS, DUNGEON_WALK_TIMEOUT)
         task.wait(0.5)
+
         local pg = player:FindFirstChild("PlayerGui")
         local startBtn
         if pg then
@@ -674,14 +657,10 @@ local function runAnimalSimMode()
                 if panel then startBtn = panel:WaitForChild("Start", 5) end
             end
         end
+
         if startBtn then
-            print("[AnimalSim] Жму Start")
+            print("[AnimalSim] Жму Start (VirtualUser, 1 раз)")
             clickGuiButton(startBtn)
-            task.wait(1.5)
-            if game.PlaceId == ANIMAL_SIM_PLACE_ID then
-                print("[AnimalSim] Жму повторно")
-                clickGuiButton(startBtn)
-            end
         else
             warn("[AnimalSim] Кнопка Start не найдена")
         end
