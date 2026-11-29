@@ -1,6 +1,6 @@
 -- ============================================================
 --  Универсальный скрипт с определением игры:
---   • ANIMAL SIMULATOR → ходьба к точке + клик Start (1 раз, 1 метод)
+--   • ANIMAL SIMULATOR → ходьба к точке + клик Start (firesignal)
 --   • ДАНЖ → hover + auto-attack + Wave/NPC/Traffic мониторинг
 --  Триггеры ресета:
 --   • Toy пропал из WaveBar (или label исчез > 5с)
@@ -142,9 +142,35 @@ local function setupQueueOnTeleport()
     return queued
 end
 
--- ТОЛЬКО VirtualUser — один физический клик по центру кнопки
+-- === КЛИК: firesignal (основной) → getconnections → VirtualUser ===
 local function clickGuiButton(btn)
     if not btn then return false end
+
+    -- 1) firesignal
+    if type(firesignal) == "function" then
+        local ok = false
+        pcall(function() firesignal(btn.MouseButton1Click); ok = true end)
+        pcall(function() firesignal(btn.Activated);       ok = true end)
+        if ok then return true end
+    end
+
+    -- 2) getconnections
+    if type(getconnections) == "function" then
+        local fired = false
+        pcall(function()
+            for _, c in ipairs(getconnections(btn.MouseButton1Click)) do
+                c:Fire(); fired = true
+            end
+        end)
+        pcall(function()
+            for _, c in ipairs(getconnections(btn.Activated)) do
+                c:Fire(); fired = true
+            end
+        end)
+        if fired then return true end
+    end
+
+    -- 3) VirtualUser
     return pcall(function()
         local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
         VirtualUser:Button1Down(pos)
@@ -388,7 +414,7 @@ local function autoLoop()
                 if not isVisible and (tick() - lastClickAt) > 0.8 then
                     local btn = getAutoAttackButton()
                     if btn then
-                        print("[Auto] AutoAttackState OFF — клик Topbar")
+                        print("[Auto] AutoAttackState OFF — клик Topbar (firesignal)")
                         clickGuiButton(btn)
                         lastClickAt = tick()
                         task.wait(0.3)
@@ -637,7 +663,7 @@ local function trafficMonitor()
 end
 
 -- ============================================================
---  ANIMAL SIM: ХОДЬБА + START (1 КЛИК, 1 МЕТОД)
+--  ANIMAL SIM: ХОДЬБА + START (firesignal, 1 раз)
 -- ============================================================
 local function runAnimalSimMode()
     print("[AnimalSim] Режим Animal Simulator")
@@ -659,7 +685,7 @@ local function runAnimalSimMode()
         end
 
         if startBtn then
-            print("[AnimalSim] Жму Start (VirtualUser, 1 раз)")
+            print("[AnimalSim] Жму Start (firesignal, 1 раз)")
             clickGuiButton(startBtn)
         else
             warn("[AnimalSim] Кнопка Start не найдена")
