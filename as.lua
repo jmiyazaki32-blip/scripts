@@ -1,11 +1,13 @@
 -- ============================================================
 --  Универсальный скрипт с определением игры:
---   • ANIMAL SIMULATOR → ходьба к точке + клик Start (firesignal)
---   • ДАНЖ → hover + auto-attack + Wave/NPC/Traffic мониторинг
+--   • ANIMAL SIMULATOR → ходьба к точке + клик Start (1 раз)
+--   • ДАНЖ → hover + auto-attack + Wave/NPC/Traffic/PlayerCount мониторинг
 --  Триггеры ресета:
 --   • Toy пропал из WaveBar (или label исчез > 5с)
 --   • NPC отсутствует > 10с (или не появился > 15с)
 --   • В GUI найдено "Turn on the traffic switches"
+--   • В данже больше 1 игрока (не соло)
+--  Клик: firesignal (для GuiButton) → VirtualUser (фолбэк)
 -- ============================================================
 
 local Players     = game:GetService("Players")
@@ -80,6 +82,11 @@ local TRAFFIC_STRING          = "Turn on the traffic switches"
 local TRAFFIC_CHECK_DELAY     = 1.0
 local TRAFFIC_COOLDOWN        = 5.0
 
+-- === МОНИТОР КОЛИЧЕСТВА ИГРОКОВ ===
+local PLAYER_COUNT_MONITOR_ENABLED = true
+local PLAYER_COUNT_CHECK_DELAY     = 2.0
+local MAX_PLAYERS_IN_DUNGEON       = 1
+
 local LOAD_TIMEOUT       = 60
 local LOAD_STARTUP_DELAY = 2.0
 
@@ -142,41 +149,25 @@ local function setupQueueOnTeleport()
     return queued
 end
 
--- === КЛИК: firesignal (основной) → getconnections → VirtualUser ===
+-- firesignal → если GuiButton; VirtualUser → всегда (фолбэк/страховка)
 local function clickGuiButton(btn)
     if not btn then return false end
 
-    -- 1) firesignal
-    if type(firesignal) == "function" then
-        local ok = false
-        pcall(function() firesignal(btn.MouseButton1Click); ok = true end)
-        pcall(function() firesignal(btn.Activated);       ok = true end)
-        if ok then return true end
+    local signaled = false
+    if btn:IsA("GuiButton") and type(firesignal) == "function" then
+        pcall(function() firesignal(btn.MouseButton1Click) end)
+        pcall(function() firesignal(btn.Activated) end)
+        signaled = true
     end
 
-    -- 2) getconnections
-    if type(getconnections) == "function" then
-        local fired = false
-        pcall(function()
-            for _, c in ipairs(getconnections(btn.MouseButton1Click)) do
-                c:Fire(); fired = true
-            end
-        end)
-        pcall(function()
-            for _, c in ipairs(getconnections(btn.Activated)) do
-                c:Fire(); fired = true
-            end
-        end)
-        if fired then return true end
-    end
-
-    -- 3) VirtualUser
-    return pcall(function()
+    local ok = pcall(function()
         local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
         VirtualUser:Button1Down(pos)
         task.wait(0.03)
         VirtualUser:Button1Up(pos)
     end)
+
+    return ok or signaled
 end
 
 local function clickCenter()
@@ -414,7 +405,7 @@ local function autoLoop()
                 if not isVisible and (tick() - lastClickAt) > 0.8 then
                     local btn = getAutoAttackButton()
                     if btn then
-                        print("[Auto] AutoAttackState OFF — клик Topbar (firesignal)")
+                        print("[Auto] AutoAttackState OFF — клик (firesignal + VirtualUser)")
                         clickGuiButton(btn)
                         lastClickAt = tick()
                         task.wait(0.3)
@@ -663,7 +654,33 @@ local function trafficMonitor()
 end
 
 -- ============================================================
---  ANIMAL SIM: ХОДЬБА + START (firesignal, 1 раз)
+--  ДАНЖ: МОНИТОР КОЛИЧЕСТВА ИГРОКОВ
+-- ============================================================
+local function playerCountMonitor()
+    local lastAttempt = 0
+    while true do
+        if PLAYER_COUNT_MONITOR_ENABLED and not state.rejoining then
+            if (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
+                local plrs = Players:GetPlayers()
+                local count = #plrs
+                if count > MAX_PLAYERS_IN_DUNGEON then
+                    local names = {}
+                    for _, p in ipairs(plrs) do
+                        table.insert(names, p.Name)
+                    end
+                    print(("[Players] В данже %d игроков (%s) > %d — рестарт")
+                        :format(count, table.concat(names, ", "), MAX_PLAYERS_IN_DUNGEON))
+                    lastAttempt = tick()
+                    fullRestartCycle(("В данже %d игроков"):format(count))
+                end
+            end
+        end
+        task.wait(PLAYER_COUNT_CHECK_DELAY)
+    end
+end
+
+-- ============================================================
+--  ANIMAL SIM: ХОДЬБА + START (1 КЛИК)
 -- ============================================================
 local function runAnimalSimMode()
     print("[AnimalSim] Режим Animal Simulator")
@@ -685,7 +702,7 @@ local function runAnimalSimMode()
         end
 
         if startBtn then
-            print("[AnimalSim] Жму Start (firesignal, 1 раз)")
+            print("[AnimalSim] Жму Start (firesignal + VirtualUser)")
             clickGuiButton(startBtn)
         else
             warn("[AnimalSim] Кнопка Start не найдена")
@@ -720,6 +737,7 @@ local function runDungeonMode()
         task.spawn(waveMonitor)
         task.spawn(npcMonitor)
         task.spawn(trafficMonitor)
+        task.spawn(playerCountMonitor)
         start()
     end)
 end
