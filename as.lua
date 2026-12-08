@@ -4,10 +4,9 @@
 --  • В Animal Sim: ходьба → выбор данжа (Toy→Ice через Next) → Start
 --  • В данже (ждём 5с после загрузки):
 --      - Hover над NPC + AutoAttack + Pickups
---      - Wave: "Ice" в WaveBar.TextLabel (2с → рестарт)
---      - Wave: "Wave 4/7" → рестарт (прошли данж)
---      - NPC: отсутствует 10с → рестарт
---      - Traffic: "Turn on the traffic switches" → рестарт
+--      - Wave: "Wave 4/7" в WaveBar.TextLabel → рестарт
+--      - WaveBar исчез >5с → рестарт
+--      - NPC: отсутствует 10с / не появился 15с → рестарт
 --      - Braziers: "Light the braziers 0/3" → свитчи (2с перед каждым) → пауза 3с → Build[125]
 --      - PlayerCount > 1 → выход в основную игру
 --  • Клики: VirtualUser + VIM + mousemove (PC + Mobile)
@@ -61,15 +60,12 @@ local WEAPON_OFFSET_Y  = 3
 local FIREBALL_NAME        = "Fireball"
 local FIREBALL_EQUIP_RETRY = 0.2
 
--- === WAVE (Ice + финиш Wave 4/7) ===
+-- === WAVE (триггер рестарта — "Wave 4/7") ===
 local WAVE_MONITOR_ENABLED  = true
-local WAVE_TARGET_STRING    = "Ice"
-local WAVE_FINISH_STRING    = "Wave 4/7"
+local WAVE_RESET_STRING     = "Wave 4/7"
 local WAVE_CHECK_DELAY      = 0.5
 local WAVE_RECHECK_DELAY    = 0.15
-local WAVE_GONE_DELAY       = 2.0
 local WAVE_LABEL_NIL_GRACE  = 5.0
-local WAVE_START_GRACE      = 30.0
 local REJOIN_RETRY_COOLDOWN = 5.0
 
 -- === NPC ===
@@ -78,12 +74,6 @@ local NPC_CHECK_DELAY     = 0.5
 local NPC_GONE_DELAY      = 10.0
 local NPC_START_GRACE     = 15.0
 
--- === TRAFFIC ===
-local TRAFFIC_MONITOR_ENABLED = true
-local TRAFFIC_STRING          = "Turn on the traffic switches"
-local TRAFFIC_CHECK_DELAY     = 1.0
-local TRAFFIC_COOLDOWN        = 5.0
-
 -- === BRAZIERS ===
 local BRAZIER_MONITOR_ENABLED    = true
 local BRAZIER_BASE_STRING        = "light the braziers"
@@ -91,10 +81,10 @@ local BRAZIER_PROGRESS_STRING    = "0/3"
 local BRAZIER_CHECK_DELAY        = 1.0
 local BRAZIER_COOLDOWN           = 10.0
 local BRAZIER_PROMPT_HOLD        = 0.1
-local BRAZIER_BEFORE_TP_WAIT     = 2.0   -- пауза ПЕРЕД каждым телепортом к свитчу
-local BRAZIER_TP_DELAY           = 0.3   -- пауза ПОСЛЕ телепорта (settle)
-local BRAZIER_POST_FIRE_WAIT     = 0.3   -- пауза после fireproximityprompt
-local BRAZIER_POST_LIGHT_WAIT    = 3.0   -- пауза после зажигания всех
+local BRAZIER_BEFORE_TP_WAIT     = 2.0
+local BRAZIER_TP_DELAY           = 0.3
+local BRAZIER_POST_FIRE_WAIT     = 0.3
+local BRAZIER_POST_LIGHT_WAIT    = 3.0
 local BRAZIER_FINAL_WAIT         = 1.0
 
 -- === PLAYER COUNT ===
@@ -140,7 +130,6 @@ state.atPickup       = state.atPickup       or false
 state.lastPotionTime = state.lastPotionTime or 0
 state.lastWeaponTime = state.lastWeaponTime or 0
 state.rejoining      = state.rejoining      or false
-state.waveSeen       = state.waveSeen       or false
 getgenv().HoverTargetState = state
 
 local function getNPC() return workspace:FindFirstChild("NPC") end
@@ -715,7 +704,7 @@ local function leaveToMainGame(reason)
 end
 
 -- ============================================================
---  МОНИТОР WAVE (Ice + Wave 4/7)
+--  МОНИТОР WAVE (триггер: "Wave 4/7")
 -- ============================================================
 local function getWaveLabel()
     local pg = player:FindFirstChild("PlayerGui")
@@ -728,18 +717,18 @@ local function getWaveLabel()
 end
 
 local function waveMonitor()
-    local labelNil, waveGone, lastAttempt = 0, 0, 0
-    local startTime = tick()
+    local labelNil, lastAttempt = 0, 0
     while true do
         local sleepFor = WAVE_CHECK_DELAY
         if WAVE_MONITOR_ENABLED then
             local label = getWaveLabel()
             if not label then
                 if labelNil == 0 then labelNil = tick() end
-                if state.waveSeen then sleepFor = WAVE_RECHECK_DELAY end
-                if state.waveSeen and (tick() - labelNil) > WAVE_LABEL_NIL_GRACE
+                sleepFor = WAVE_RECHECK_DELAY
+                if (tick() - labelNil) > WAVE_LABEL_NIL_GRACE
                    and not state.rejoining and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
                     lastAttempt = tick()
+                    print("[Wave] WaveBar исчез на >" .. WAVE_LABEL_NIL_GRACE .. "с — рестарт")
                     fullRestartCycle("Wave label пропал")
                 end
             else
@@ -747,41 +736,13 @@ local function waveMonitor()
                 local text = ""
                 pcall(function() text = label.Text or "" end)
 
-                if string.find(text, WAVE_FINISH_STRING, 1, true) then
+                -- ЕДИНСТВЕННЫЙ триггер — "Wave 4/7"
+                if string.find(text, WAVE_RESET_STRING, 1, true) then
                     if not state.rejoining and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
                         lastAttempt = tick()
-                        print(("[Wave] Достигли %s — рестарт в новый данж"):format(WAVE_FINISH_STRING))
-                        fullRestartCycle(("Достигли %s"):format(WAVE_FINISH_STRING))
-                    end
-                    waveGone = 0
-                    state.waveSeen = true
-                    task.wait(sleepFor)
-                    continue
-                end
-
-                local hasIce = string.find(text, WAVE_TARGET_STRING, 1, true) ~= nil
-                if hasIce then
-                    if not state.waveSeen then print(("[Wave] Ice найдено: %q"):format(text))
-                    elseif waveGone ~= 0 then print(("[Wave] Ice вернулся через %.2fс"):format(tick() - waveGone)) end
-                    waveGone = 0
-                    state.waveSeen = true
-                elseif state.waveSeen then
-                    sleepFor = WAVE_RECHECK_DELAY
-                    if waveGone == 0 then
-                        waveGone = tick()
-                        print(("[Wave] Ice пропал (текст: %q)"):format(text))
-                    end
-                    if tick() - waveGone >= WAVE_GONE_DELAY
-                       and not state.rejoining and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
-                        lastAttempt = tick()
-                        fullRestartCycle("Ice не вернулся за 2с")
-                    end
-                else
-                    if (tick() - startTime) > WAVE_START_GRACE
-                       and not state.rejoining and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
-                        lastAttempt = tick()
-                        warn("[Wave] Ice так и не появился за " .. WAVE_START_GRACE .. "с — рестарт")
-                        fullRestartCycle("Ice не появился")
+                        print(("[Wave] Найдено %q (триггер %q) — рестарт")
+                            :format(text, WAVE_RESET_STRING))
+                        fullRestartCycle(("WaveBar: %q"):format(text))
                     end
                 end
             end
@@ -825,41 +786,7 @@ local function npcMonitor()
 end
 
 -- ============================================================
---  МОНИТОР TRAFFIC
--- ============================================================
-local function findTrafficText()
-    local pg = player:FindFirstChild("PlayerGui")
-    if not pg then return nil end
-    for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("GuiObject") then
-            local ok, txt = pcall(function() return d.Text end)
-            if ok and type(txt) == "string" and string.find(txt, TRAFFIC_STRING, 1, true) then
-                return d
-            end
-            if string.find(d.Name, TRAFFIC_STRING, 1, true) then return d end
-        end
-    end
-    return nil
-end
-
-local function trafficMonitor()
-    local lastAttempt = 0
-    while true do
-        if TRAFFIC_MONITOR_ENABLED and not state.rejoining
-           and (tick() - lastAttempt) > TRAFFIC_COOLDOWN then
-            local found = findTrafficText()
-            if found then
-                print(("[Traffic] '%s' в %s — рестарт"):format(TRAFFIC_STRING, found:GetFullName()))
-                lastAttempt = tick()
-                fullRestartCycle("traffic switches")
-            end
-        end
-        task.wait(TRAFFIC_CHECK_DELAY)
-    end
-end
-
--- ============================================================
---  МОНИТОР BRAZIERS (Light the braziers 0/3 → свитчи → Build[125])
+--  МОНИТОР BRAZIERS
 -- ============================================================
 local function textMatchesBraziers(text)
     if not text or text == "" then return false end
@@ -928,7 +855,6 @@ local function handleBraziers()
     for i, prompt in ipairs(prompts) do
         local pos = getPromptPosition(prompt)
         if pos then
-            -- === ПАУЗА 2с ПЕРЕД КАЖДЫМ ТЕЛЕПОРТОМ ===
             print(("[Braziers] %d/%d — пауза %.1fс перед телепортом")
                 :format(i, #prompts, BRAZIER_BEFORE_TP_WAIT))
             task.wait(BRAZIER_BEFORE_TP_WAIT)
@@ -947,7 +873,6 @@ local function handleBraziers()
         end
     end
 
-    -- === ПАУЗА 3 СЕКУНДЫ ПОСЛЕ ЗАЖИГАНИЯ ===
     print(("[Braziers] Все зажжены — жду %.1fс перед телепортом к Build[125]")
         :format(BRAZIER_POST_LIGHT_WAIT))
     task.wait(BRAZIER_POST_LIGHT_WAIT)
@@ -1090,7 +1015,6 @@ local function runDungeonMode()
         if state.rejoining then return end
         task.spawn(waveMonitor)
         task.spawn(npcMonitor)
-        task.spawn(trafficMonitor)
         task.spawn(brazierMonitor)
         task.spawn(playerCountMonitor)
         start()
