@@ -1,7 +1,7 @@
 -- ============================================================
 --  Универсальный скрипт: Animal Sim + Данж
---  • В Animal Sim: ходьба → ГАРАНТИРОВАННЫЙ выбор Ice (с проверкой) → Start
---  • Проверка перед Start: слот должен показывать "Ice", иначе рестарт
+--  • Работает на PC и Mobile (клики через firesignal + getconnections + VirtualUser)
+--  • В Animal Sim: ходьба → ГАРАНТИРОВАННЫЙ выбор Ice → Start
 --  • Wave: "Wave 4/7" → рестарт
 --  • NPC / Braziers / PlayerCount мониторы
 -- ============================================================
@@ -91,7 +91,7 @@ local REJOINING_TIMEOUT            = 30.0
 local ANTI_AFK_ENABLED  = true
 local ANTI_AFK_INTERVAL = 60.0
 
--- === ВЫБОР ДАНЖА (Ice, с проверкой) ===
+-- === ВЫБОР ДАНЖА ===
 local TARGET_PLAYER_NAME        = "1thAprilJoke"
 local DUNGEON_SLOT_INDEX        = 7
 local DUNGEON_BAD_STRING        = "Toy"
@@ -131,56 +131,74 @@ getgenv().HoverTargetState = state
 local function getNPC() return workspace:FindFirstChild("NPC") end
 
 -- ============================================================
---  КРОССПЛАТФОРМЕННЫЙ КЛИК
+--  КРОССПЛАТФОРМЕННЫЙ КЛИК (PC + MOBILE)
 -- ============================================================
-local function clickAt(x, y)
-    local done = false
-    local pos = Vector2.new(x, y)
-
-    pcall(function()
-        VirtualUser:CaptureController()
-        VirtualUser:Button1Down(pos)
-        task.wait(0.03)
-        VirtualUser:Button1Up(pos)
-        done = true
-    end)
-
-    pcall(function()
-        VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
-        task.wait(0.03)
-        VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
-        done = true
-    end)
-
-    pcall(function()
-        if type(mousemove) == "function" then
-            mousemove(x, y)
-            task.wait(0.02)
-        end
-        if type(mouse1click) == "function" then
-            mouse1click()
-            done = true
-        end
-    end)
-
-    return done
-end
-
 local function clickGuiButton(btn)
-    if not btn then return false end
-    if btn:IsA("GuiButton") and type(firesignal) == "function" then
-        pcall(function() firesignal(btn.MouseButton1Click) end)
-        pcall(function() firesignal(btn.Activated) end)
+    if not btn or not btn.Visible then return false end
+
+    -- ============ МЕТОД 1: getconnections (лучший для mobile) ============
+    if type(getconnections) == "function" then
+        local fired = false
+        pcall(function()
+            for _, c in ipairs(getconnections(btn.MouseButton1Click)) do
+                c:Fire(); fired = true
+            end
+        end)
+        pcall(function()
+            for _, c in ipairs(getconnections(btn.Activated)) do
+                c:Fire(); fired = true
+            end
+        end)
+        if fired then
+            task.wait(0.05)
+            return true
+        end
     end
+
+    -- ============ МЕТОД 2: firesignal ============
+    if type(firesignal) == "function" then
+        local fired = false
+        pcall(function() firesignal(btn.MouseButton1Click); fired = true end)
+        pcall(function() firesignal(btn.Activated); fired = true end)
+        if fired then
+            task.wait(0.05)
+            return true
+        end
+    end
+
+    -- ============ МЕТОД 3: VirtualUser + VIM (PC и некоторые mobile) ============
     local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
-    return clickAt(pos.X, pos.Y)
+    if pos.X > 0 and pos.Y > 0 then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:Button1Down(pos)
+            task.wait(0.03)
+            VirtualUser:Button1Up(pos)
+        end)
+        pcall(function()
+            VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 0)
+            task.wait(0.03)
+            VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 0)
+        end)
+    end
+
+    return false
 end
 
 local function clickCenter()
     local cam = workspace.CurrentCamera
     if not cam then return end
     local vp = cam.ViewportSize
-    clickAt(vp.X / 2, vp.Y / 2)
+    local c = Vector2.new(vp.X / 2, vp.Y / 2)
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:Button1Down(c)
+        VirtualUser:Button1Up(c)
+    end)
+    pcall(function()
+        VIM:SendMouseButtonEvent(c.X, c.Y, 0, true, game, 0)
+        VIM:SendMouseButtonEvent(c.X, c.Y, 0, false, game, 0)
+    end)
 end
 
 -- ============================================================
@@ -516,7 +534,7 @@ local function start()
 end
 
 -- ============================================================
---  ВЫБОР ДАНЖА — ГАРАНТИРОВАННО Ice (иначе false)
+--  ВЫБОР ДАНЖА
 -- ============================================================
 local function getDungeonPanel()
     local owner = Players:FindFirstChild(TARGET_PLAYER_NAME) or player
@@ -528,17 +546,47 @@ local function getDungeonPanel()
     return gui:FindFirstChild("Panel")
 end
 
-local function getSlotText(panel)
+local function findDungeonSlot(panel)
     if not panel then return nil end
+
+    local names = {
+        "Selected", "SelectedLabel", "SelectedDungeon",
+        "DungeonLabel", "DungeonName", "CurrentDungeon",
+        "NameLabel", "Name", "Value", "ValueLabel",
+        "Slot", "SlotLabel", "TextLabel",
+    }
+    for _, n in ipairs(names) do
+        local obj = panel:FindFirstChild(n, true)
+        if obj and obj:IsA("TextLabel") then return obj end
+    end
+
+    local knownWords = { "Ice", "Toy", "City", "Candy", "Desert", "Forest" }
+    for _, d in ipairs(panel:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            local txt = ""
+            pcall(function() txt = d.Text or "" end)
+            for _, w in ipairs(knownWords) do
+                if string.find(txt, w, 1, true) then return d end
+            end
+        end
+    end
+
     local kids = panel:GetChildren()
-    local slot = kids[DUNGEON_SLOT_INDEX]
+    return kids[DUNGEON_SLOT_INDEX]
+end
+
+local function readSlotText(slot)
     if not slot then return nil end
     local ok, txt = pcall(function() return slot.Text end)
     if ok and type(txt) == "string" then return txt end
     return nil
 end
 
--- Возвращает true ТОЛЬКО если в слоте "Ice" (проверяет и до, и после листания)
+local function isIceText(txt)
+    if not txt or txt == "" then return false end
+    return string.find(string.lower(txt), "ice", 1, true) ~= nil
+end
+
 local function selectDungeonType()
     local panel = getDungeonPanel()
     if not panel then
@@ -546,41 +594,67 @@ local function selectDungeonType()
         return false
     end
 
-    -- 1) Сразу Ice?
-    local txt = getSlotText(panel)
-    if not txt then
-        warn("[Dungeon] Слот " .. DUNGEON_SLOT_INDEX .. " без .Text")
+    local slot = findDungeonSlot(panel)
+    if not slot then
+        warn("[Dungeon] Не нашёл слот")
         return false
     end
-    print(("[Dungeon] Текущий слот[%d] = %q"):format(DUNGEON_SLOT_INDEX, txt))
+    print(("[Dungeon] Слот = %s | Text=%q"):format(slot:GetFullName(), readSlotText(slot) or "nil"))
 
-    if string.find(txt, DUNGEON_GOOD_STRING, 1, true) then
-        print(("[Dungeon] Уже %s — готово"):format(DUNGEON_GOOD_STRING))
+    if isIceText(readSlotText(slot)) then
+        print("[Dungeon] Уже Ice — готово")
         return true
     end
 
-    -- 2) Иначе листаем Next до Ice
     local nextBtn = panel:FindFirstChild("Next")
     if not nextBtn then
         warn("[Dungeon] Кнопка Next не найдена")
         return false
     end
 
-    print(("[Dungeon] Ищем %s — листаю Next"):format(DUNGEON_GOOD_STRING))
-    for i = 1, DUNGEON_MAX_NEXT_CLICKS do
+    local clicks = 0
+    while clicks < DUNGEON_MAX_NEXT_CLICKS do
+        local before = readSlotText(slot)
+
         clickGuiButton(nextBtn)
         task.wait(DUNGEON_NEXT_WAIT)
 
-        txt = getSlotText(panel)
-        print(("[Dungeon] Клик %d/%d → %q"):format(i, DUNGEON_MAX_NEXT_CLICKS, txt or "nil"))
+        local after = readSlotText(slot)
 
-        if txt and string.find(txt, DUNGEON_GOOD_STRING, 1, true) then
-            print(("[Dungeon] Дошли до %s — готово"):format(DUNGEON_GOOD_STRING))
-            return true
+        if before ~= after then
+            clicks = clicks + 1
+            print(("[Dungeon] Клик %d: %q → %q")
+                :format(clicks, before or "nil", after or "nil"))
+            if isIceText(after) then
+                print(("[Dungeon] Дошли до Ice (%q) — готово"):format(after))
+                return true
+            end
+        else
+            -- Не сработало. Пробуем "жёсткие" альтернативы
+            print("[Dungeon] Клик не сработал — пробую firesignal напрямую")
+
+            pcall(function()
+                if type(firesignal) == "function" then
+                    firesignal(nextBtn.MouseButton1Click)
+                    firesignal(nextBtn.Activated)
+                end
+            end)
+            task.wait(0.4)
+
+            local after2 = readSlotText(slot)
+            if after2 ~= before then
+                clicks = clicks + 1
+                print(("[Dungeon] firesignal сработал: %q → %q")
+                    :format(before or "nil", after2 or "nil"))
+                if isIceText(after2) then return true end
+            else
+                warn("[Dungeon] Ни clickGuiButton, ни firesignal не сработали — abort")
+                return false
+            end
         end
     end
 
-    warn(("[Dungeon] За %d кликов %s не найден"):format(DUNGEON_MAX_NEXT_CLICKS, DUNGEON_GOOD_STRING))
+    warn(("[Dungeon] За %d кликов Ice не найден"):format(clicks))
     return false
 end
 
@@ -621,7 +695,7 @@ local function fullRestartCycle(reason)
 end
 
 -- ============================================================
---  LEAVE TO MAIN (>1 игроков)
+--  LEAVE TO MAIN
 -- ============================================================
 local function tryClickExitButton()
     local pg = player:FindFirstChild("PlayerGui")
@@ -726,7 +800,6 @@ local function waveMonitor()
                 labelNil = 0
                 local text = ""
                 pcall(function() text = label.Text or "" end)
-
                 if string.find(text, WAVE_RESET_STRING, 1, true) then
                     if not state.rejoining and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
                         lastAttempt = tick()
@@ -938,7 +1011,7 @@ local function playerCountMonitor()
 end
 
 -- ============================================================
---  ANIMAL SIM: ХОДЬБА → ВЫБОР ICE (с проверкой) → START
+--  ANIMAL SIM: ХОДЬБА → ВЫБОР ICE → START
 -- ============================================================
 local function runAnimalSimMode()
     print("[AnimalSim] Режим Animal Simulator")
@@ -950,7 +1023,6 @@ local function runAnimalSimMode()
         walkToPoint(DUNGEON_POS, DUNGEON_WALK_TIMEOUT)
         task.wait(0.5)
 
-        -- Ждём появления Panel до 10с
         local panel
         for _ = 1, 20 do
             panel = getDungeonPanel()
@@ -963,7 +1035,6 @@ local function runAnimalSimMode()
             return
         end
 
-        -- Цикл выбора Ice (до DUNGEON_SELECT_ATTEMPTS попыток)
         local selected = false
         for attempt = 1, DUNGEON_SELECT_ATTEMPTS do
             print(("[Dungeon] Попытка выбора Ice #%d/%d"):format(attempt, DUNGEON_SELECT_ATTEMPTS))
@@ -983,10 +1054,10 @@ local function runAnimalSimMode()
             return
         end
 
-        -- === ФИНАЛЬНАЯ ПРОВЕРКА ПЕРЕД START ===
         task.wait(0.3)
-        local finalTxt = getSlotText(getDungeonPanel())
-        if not finalTxt or not string.find(finalTxt, DUNGEON_GOOD_STRING, 1, true) then
+        local finalSlot = findDungeonSlot(getDungeonPanel())
+        local finalTxt  = readSlotText(finalSlot)
+        if not isIceText(finalTxt) then
             warn(("[Dungeon] Перед Start слот НЕ Ice (%q) — НЕ жму Start, рестарт")
                 :format(tostring(finalTxt)))
             fullRestartCycle("Слот не Ice перед Start")
@@ -1042,6 +1113,8 @@ getgenv().HoverToggle = {
     restart = fullRestartCycle,
     leave = leaveToMainGame,
     selectDungeonType = selectDungeonType,
+    findDungeonSlot = findDungeonSlot,
+    isIceText = isIceText,
     handleBraziers = handleBraziers,
     state = state,
     isAnimalSim = IS_ANIMAL_SIM,
