@@ -8,7 +8,7 @@
 --      - Wave: "Wave 4/7" → рестарт (прошли данж)
 --      - NPC: отсутствует 10с → рестарт
 --      - Traffic: "Turn on the traffic switches" → рестарт
---      - Braziers: "Light the braziers 0/3" → свитчи → ПАУЗА 3с → Build[125]
+--      - Braziers: "Light the braziers 0/3" → свитчи (2с перед каждым) → пауза 3с → Build[125]
 --      - PlayerCount > 1 → выход в основную игру
 --  • Клики: VirtualUser + VIM + mousemove (PC + Mobile)
 -- ============================================================
@@ -85,15 +85,17 @@ local TRAFFIC_CHECK_DELAY     = 1.0
 local TRAFFIC_COOLDOWN        = 5.0
 
 -- === BRAZIERS ===
-local BRAZIER_MONITOR_ENABLED   = true
-local BRAZIER_BASE_STRING       = "light the braziers"
-local BRAZIER_PROGRESS_STRING   = "0/3"
-local BRAZIER_CHECK_DELAY       = 1.0
-local BRAZIER_COOLDOWN          = 10.0
-local BRAZIER_PROMPT_HOLD       = 0.1
-local BRAZIER_TP_DELAY          = 0.3
-local BRAZIER_POST_LIGHT_WAIT   = 3.0   -- пауза после зажигания всех бразиеров
-local BRAZIER_FINAL_WAIT        = 1.0
+local BRAZIER_MONITOR_ENABLED    = true
+local BRAZIER_BASE_STRING        = "light the braziers"
+local BRAZIER_PROGRESS_STRING    = "0/3"
+local BRAZIER_CHECK_DELAY        = 1.0
+local BRAZIER_COOLDOWN           = 10.0
+local BRAZIER_PROMPT_HOLD        = 0.1
+local BRAZIER_BEFORE_TP_WAIT     = 2.0   -- пауза ПЕРЕД каждым телепортом к свитчу
+local BRAZIER_TP_DELAY           = 0.3   -- пауза ПОСЛЕ телепорта (settle)
+local BRAZIER_POST_FIRE_WAIT     = 0.3   -- пауза после fireproximityprompt
+local BRAZIER_POST_LIGHT_WAIT    = 3.0   -- пауза после зажигания всех
+local BRAZIER_FINAL_WAIT         = 1.0
 
 -- === PLAYER COUNT ===
 local PLAYER_COUNT_MONITOR_ENABLED = true
@@ -857,7 +859,7 @@ local function trafficMonitor()
 end
 
 -- ============================================================
---  МОНИТОР BRAZIERS (Light the braziers 0/3 → свитчи → пауза 3с → Build[125])
+--  МОНИТОР BRAZIERS (Light the braziers 0/3 → свитчи → Build[125])
 -- ============================================================
 local function textMatchesBraziers(text)
     if not text or text == "" then return false end
@@ -926,6 +928,11 @@ local function handleBraziers()
     for i, prompt in ipairs(prompts) do
         local pos = getPromptPosition(prompt)
         if pos then
+            -- === ПАУЗА 2с ПЕРЕД КАЖДЫМ ТЕЛЕПОРТОМ ===
+            print(("[Braziers] %d/%d — пауза %.1fс перед телепортом")
+                :format(i, #prompts, BRAZIER_BEFORE_TP_WAIT))
+            task.wait(BRAZIER_BEFORE_TP_WAIT)
+
             root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
             root.AssemblyLinearVelocity  = Vector3.zero
             root.AssemblyAngularVelocity = Vector3.zero
@@ -934,7 +941,7 @@ local function handleBraziers()
             local fired = pcall(function() fireproximityprompt(prompt) end)
             print(("[Braziers] %d/%d %s | fired=%s")
                 :format(i, #prompts, prompt:GetFullName(), tostring(fired)))
-            task.wait(0.3)
+            task.wait(BRAZIER_POST_FIRE_WAIT)
         else
             warn(("[Braziers] Не смог получить позицию для %s"):format(prompt:GetFullName()))
         end
