@@ -36,7 +36,7 @@ local LOADER_CODE = ""
 -- === ХОВЕР ===
 local HEIGHT_ABOVE   = 6.5
 local RESELECT_DELAY = 0.2
-local CLICK_RATE     = 0.1
+local CLICK_RATE     = 0.7
 local CLICK_ENABLED  = true
 
 -- === ПИКАПЫ ===
@@ -92,7 +92,7 @@ local ANTI_AFK_INTERVAL = 60.0
 
 -- === ВЫБОР ДАНЖА — ТОЛЬКО Ice ===
 local TARGET_PLAYER_NAME        = "1thAprilJoke"
-local DUNGEON_GOOD_STRING       = "Ice"
+local DUNGEON_GOOD_STRING       = "Ice"      -- искать только Ice, ничего кроме
 local DUNGEON_MAX_NEXT_CLICKS   = 20
 local DUNGEON_NEXT_WAIT         = 0.6
 local DUNGEON_SELECT_ATTEMPTS   = 5
@@ -131,12 +131,15 @@ local function getNPC() return workspace:FindFirstChild("NPC") end
 -- ============================================================
 local function clickGuiButton(btn, verbose)
     if not btn or not btn.Visible then return false end
+
+    -- Снимаем блокировку Interactable
     pcall(function()
         if btn.Interactable == false then btn.Interactable = true end
     end)
 
     local fired = false
 
+    -- 1) getconnections — самый надёжный на mobile
     if type(getconnections) == "function" then
         for _, sigName in ipairs({ "MouseButton1Click", "Activated", "TouchTap" }) do
             pcall(function()
@@ -157,6 +160,7 @@ local function clickGuiButton(btn, verbose)
         end
     end
 
+    -- 2) firesignal
     if type(firesignal) == "function" then
         for _, sigName in ipairs({ "MouseButton1Click", "Activated", "TouchTap" }) do
             pcall(function()
@@ -169,6 +173,7 @@ local function clickGuiButton(btn, verbose)
         end
     end
 
+    -- 3) VirtualUser + VIM + mousemove (PC и часть mobile)
     local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
     if pos.X > 0 and pos.Y > 0 then
         pcall(function()
@@ -543,6 +548,7 @@ local function getDungeonPanel()
     return gui:FindFirstChild("Panel")
 end
 
+-- Ищем слот по имени (Selected / DungeonLabel / ...) или по содержимому текста
 local function findDungeonSlot(panel)
     if not panel then return nil end
 
@@ -582,6 +588,7 @@ local function isIceText(txt)
     return string.find(string.lower(txt), "ice", 1, true) ~= nil
 end
 
+-- Возвращает true ТОЛЬКО если в слоте "Ice"
 local function selectDungeonType()
     local panel = getDungeonPanel()
     if not panel then
@@ -972,6 +979,7 @@ local function runAnimalSimMode()
             return
         end
 
+        -- Финальная проверка: точно Ice?
         task.wait(0.3)
         local finalSlot = findDungeonSlot(getDungeonPanel())
         if not isIceText(readSlotText(finalSlot)) then
@@ -979,7 +987,7 @@ local function runAnimalSimMode()
             return
         end
 
-        print("[AnimalSim] Ice подтверждён — жму Start")
+        print(("[AnimalSim] Ice подтверждён — жму Start"))
         local finalPanel = getDungeonPanel()
         local startBtn = finalPanel and finalPanel:FindFirstChild("Start", true)
         if startBtn then
