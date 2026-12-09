@@ -1,15 +1,10 @@
 -- ============================================================
---  Универсальный скрипт: Animal Sim + Данж
---  • Anti-AFK
---  • В Animal Sim: ходьба → выбор данжа (Toy→Ice через Next) → Start
---  • В данже (ждём 5с после загрузки):
---      - Hover над NPC + AutoAttack + Pickups
---      - Wave: "Wave 4/7" в WaveBar.TextLabel → рестарт
---      - WaveBar исчез >5с → рестарт
---      - NPC: отсутствует 10с / не появился 15с → рестарт
---      - Braziers: "Light the braziers 0/3" → свитчи (2с перед каждым) → пауза 3с → Build[125]
---      - PlayerCount > 1 → выход в основную игру
---  • Клики: VirtualUser + VIM + mousemove (PC + Mobile)
+--  Animal Sim + Данж
+--  • Reset по: "Find the fire crystal" (в любом месте PlayerGui)
+--  • Reset по: WaveBar исчез > 5с
+--  • Reset по: NPC отсутствует
+--  • Braziers: "Light the braziers 0/3" → свитчи → Build[125]
+--  • PlayerCount > 1 → выход
 -- ============================================================
 
 local Players     = game:GetService("Players")
@@ -22,31 +17,30 @@ local Teleport    = game:GetService("TeleportService")
 -- === ЖДЁМ LocalPlayer ===
 local player = Players.LocalPlayer
 if not player then
-    print("[Init] LocalPlayer не готов — жду...")
+    print("[Init] Жду LocalPlayer...")
     local t0 = tick()
     while not Players.LocalPlayer and (tick() - t0) < 30 do task.wait(0.1) end
     player = Players.LocalPlayer
-    if not player then error("[Init] LocalPlayer не появился за 30с.") end
+    if not player then error("[Init] LocalPlayer нет за 30с") end
     print("[Init] LocalPlayer:", player.Name)
 end
 
--- === ОПРЕДЕЛЕНИЕ ИГРЫ ===
+-- === ИГРА ===
 local ANIMAL_SIM_PLACE_ID = 5712833750
 local IS_ANIMAL_SIM = (game.PlaceId == ANIMAL_SIM_PLACE_ID)
-print(("[Init] PlaceId=%d | режим: %s")
-    :format(game.PlaceId, IS_ANIMAL_SIM and "ANIMAL_SIM" or "DUNGEON"))
+print(("[Init] PlaceId=%d | режим: %s"):format(game.PlaceId, IS_ANIMAL_SIM and "ANIMAL_SIM" or "DUNGEON"))
 
--- === ССЫЛКА НА СЕБЯ ===
+-- === ССЫЛКА ===
 local LOADER_URL  = "https://raw.githubusercontent.com/jmiyazaki32-blip/scripts/refs/heads/main/as.lua"
 local LOADER_CODE = ""
 
--- === НАСТРОЙКИ ХОВЕРА ===
+-- === ХОВЕР ===
 local HEIGHT_ABOVE   = 6.5
 local RESELECT_DELAY = 0.2
 local CLICK_RATE     = 0.5
 local CLICK_ENABLED  = true
 
--- === НАСТРОЙКИ ПИКАПОВ ===
+-- === ПИКАПЫ ===
 local LOW_HP_PERCENT  = 0.30
 local POTION_DURATION = 1.0
 local POTION_COOLDOWN = 3.0
@@ -60,13 +54,17 @@ local WEAPON_OFFSET_Y  = 3
 local FIREBALL_NAME        = "Fireball"
 local FIREBALL_EQUIP_RETRY = 0.2
 
--- === WAVE (триггер рестарта — "Wave 4/7") ===
+-- === WAVE SAFETY (WaveBar исчез > 5с → рестарт) ===
 local WAVE_MONITOR_ENABLED  = true
-local WAVE_RESET_STRING     = "Wave 4/7"
 local WAVE_CHECK_DELAY      = 0.5
 local WAVE_RECHECK_DELAY    = 0.15
 local WAVE_LABEL_NIL_GRACE  = 5.0
 local REJOIN_RETRY_COOLDOWN = 5.0
+
+-- === FIRE CRYSTAL (триггер рестарта в любом месте PlayerGui) ===
+local FIRE_CRYSTAL_MONITOR_ENABLED = true
+local FIRE_CRYSTAL_STRING          = "Find the fire crystal"
+local FIRE_CRYSTAL_CHECK_DELAY     = 0.5
 
 -- === NPC ===
 local NPC_MONITOR_ENABLED = true
@@ -75,17 +73,17 @@ local NPC_GONE_DELAY      = 10.0
 local NPC_START_GRACE     = 15.0
 
 -- === BRAZIERS ===
-local BRAZIER_MONITOR_ENABLED    = true
-local BRAZIER_BASE_STRING        = "light the braziers"
-local BRAZIER_PROGRESS_STRING    = "0/3"
-local BRAZIER_CHECK_DELAY        = 1.0
-local BRAZIER_COOLDOWN           = 10.0
-local BRAZIER_PROMPT_HOLD        = 0.1
-local BRAZIER_BEFORE_TP_WAIT     = 0.3
-local BRAZIER_TP_DELAY           = 0.3
-local BRAZIER_POST_FIRE_WAIT     = 0.3
-local BRAZIER_POST_LIGHT_WAIT    = 3.0
-local BRAZIER_FINAL_WAIT         = 1.0
+local BRAZIER_MONITOR_ENABLED = true
+local BRAZIER_BASE_STRING     = "light the braziers"
+local BRAZIER_PROGRESS_STRING = "0/3"
+local BRAZIER_CHECK_DELAY     = 1.0
+local BRAZIER_COOLDOWN        = 10.0
+local BRAZIER_PROMPT_HOLD     = 0.1
+local BRAZIER_BEFORE_TP_WAIT  = 0.3
+local BRAZIER_TP_DELAY        = 0.3
+local BRAZIER_POST_FIRE_WAIT  = 0.3
+local BRAZIER_POST_LIGHT_WAIT = 3.0
+local BRAZIER_FINAL_WAIT      = 1.0
 
 -- === PLAYER COUNT ===
 local PLAYER_COUNT_MONITOR_ENABLED = true
@@ -97,7 +95,7 @@ local REJOINING_TIMEOUT            = 30.0
 local ANTI_AFK_ENABLED  = true
 local ANTI_AFK_INTERVAL = 60.0
 
--- === ВЫБОР ДАНЖА (Toy → Ice) ===
+-- === ВЫБОР ДАНЖА ===
 local TARGET_PLAYER_NAME      = "1thAprilJoke"
 local DUNGEON_SLOT_INDEX      = 7
 local DUNGEON_BAD_STRING      = "Toy"
@@ -110,7 +108,6 @@ local LOAD_TIMEOUT               = 60
 local LOAD_STARTUP_DELAY_ANIMAL  = 2.0
 local LOAD_STARTUP_DELAY_DUNGEON = 5.0
 local RESTART_RESPAWN_TIMEOUT    = 15.0
-local RESTART_POST_WAIT          = 1.5
 local DUNGEON_POS                = Vector3.new(-141, 644, 456)
 local DUNGEON_WALK_TIMEOUT       = 20.0
 local ANIMAL_SIM_POST_WAIT       = 2.0
@@ -157,14 +154,8 @@ local function clickAt(x, y)
     end)
 
     pcall(function()
-        if type(mousemove) == "function" then
-            mousemove(x, y)
-            task.wait(0.02)
-        end
-        if type(mouse1click) == "function" then
-            mouse1click()
-            done = true
-        end
+        if type(mousemove) == "function" then mousemove(x, y); task.wait(0.02) end
+        if type(mouse1click) == "function" then mouse1click(); done = true end
     end)
 
     return done
@@ -224,10 +215,7 @@ end
 
 local function setupQueueOnTeleport()
     local loaderStr = buildLoaderString()
-    if not loaderStr then
-        warn("[Queue] LOADER_URL/LOADER_CODE пуст")
-        return false
-    end
+    if not loaderStr then return false end
     local queued = false
     if type(queue_on_teleport) == "function" then
         pcall(function() queue_on_teleport(loaderStr); queued = true end)
@@ -238,8 +226,6 @@ local function setupQueueOnTeleport()
     if not queued and fluxus and type(fluxus.queue_on_teleport) == "function" then
         pcall(function() fluxus.queue_on_teleport(loaderStr); queued = true end)
     end
-    if queued then print("[Queue] Автозагрузка в очереди")
-    else warn("[Queue] queue_on_teleport недоступен") end
     return queued
 end
 
@@ -255,7 +241,7 @@ local function waitForFullLoad(startupDelay)
     if player.Character and not player.Character:FindFirstChild("HumanoidRootPart") then
         player.Character:WaitForChild("HumanoidRootPart", 30)
     end
-    print(("[Load] Пауза %.1fс перед стартом..."):format(startupDelay))
+    print(("[Load] Пауза %.1fс..."):format(startupDelay))
     task.wait(startupDelay)
     print("[Load] Готово")
 end
@@ -313,10 +299,7 @@ local function setTarget(h)
     state.humanoid = h
     state.target   = h and h.Parent or nil
     if state.target then
-        print(("[Hover] Цель: %s (HP %d/%d)")
-            :format(state.target:GetFullName(), h.Health, h.MaxHealth))
-    else
-        print("[Hover] Цель сброшена")
+        print(("[Hover] Цель: %s (HP %d/%d)"):format(state.target:GetFullName(), h.Health, h.MaxHealth))
     end
 end
 
@@ -440,8 +423,7 @@ local function pickupLoop()
 end
 
 local function autoLoop()
-    local nextCheck   = 0
-    local lastClickAt = 0
+    local nextCheck, lastClickAt = 0, 0
     while state.enabled do
         if not state.rejoining and tick() >= nextCheck then
             nextCheck = tick() + FIREBALL_EQUIP_RETRY
@@ -545,7 +527,7 @@ end
 local function selectDungeonType()
     local panel = getDungeonPanel()
     if not panel then
-        warn("[Dungeon] Panel не найден — пропускаю выбор")
+        warn("[Dungeon] Panel не найден")
         return false
     end
 
@@ -557,17 +539,17 @@ local function selectDungeonType()
     print(("[Dungeon] Слот[%d] = %q"):format(DUNGEON_SLOT_INDEX, txt))
 
     if string.find(txt, DUNGEON_GOOD_STRING, 1, true) then
-        print(("[Dungeon] Уже %s — стартую без перелистывания"):format(DUNGEON_GOOD_STRING))
+        print(("[Dungeon] Уже %s"):format(DUNGEON_GOOD_STRING))
         return true
     end
     if not string.find(txt, DUNGEON_BAD_STRING, 1, true) then
-        print(("[Dungeon] Слот не содержит %s — оставляю текущий"):format(DUNGEON_BAD_STRING))
+        print(("[Dungeon] Слот не %s — оставляю"):format(DUNGEON_BAD_STRING))
         return true
     end
 
     local nextBtn = panel:FindFirstChild("Next")
     if not nextBtn then
-        warn("[Dungeon] Кнопка Next не найдена")
+        warn("[Dungeon] Next не найдена")
         return false
     end
 
@@ -578,17 +560,16 @@ local function selectDungeonType()
         txt = getSlotText(panel)
         print(("[Dungeon] Клик %d/%d → %q"):format(i, DUNGEON_MAX_NEXT_CLICKS, txt or "nil"))
         if txt and string.find(txt, DUNGEON_GOOD_STRING, 1, true) then
-            print(("[Dungeon] Дошли до %s — готово"):format(DUNGEON_GOOD_STRING))
+            print(("[Dungeon] Дошли до %s"):format(DUNGEON_GOOD_STRING))
             return true
         end
     end
-    warn(("[Dungeon] За %d кликов не дошли до %s")
-        :format(DUNGEON_MAX_NEXT_CLICKS, DUNGEON_GOOD_STRING))
+    warn(("[Dungeon] За %d кликов Ice не найден"):format(DUNGEON_MAX_NEXT_CLICKS))
     return false
 end
 
 -- ============================================================
---  RESET → TELEPORT (критические)
+--  RESET → TELEPORT
 -- ============================================================
 local function fullRestartCycle(reason)
     if state.rejoining then return false end
@@ -624,7 +605,7 @@ local function fullRestartCycle(reason)
 end
 
 -- ============================================================
---  LEAVE TO MAIN (>1 игроков)
+--  LEAVE TO MAIN
 -- ============================================================
 local function tryClickExitButton()
     local pg = player:FindFirstChild("PlayerGui")
@@ -651,60 +632,46 @@ end
 local function leaveToMainGame(reason)
     if state.rejoining then return false end
     state.rejoining = true
-    print(("[Leave] %s — выходим в основную игру"):format(reason or ">1 игрока"))
+    print(("[Leave] %s"):format(reason or ">1 игрока"))
     pcall(stop)
     setupQueueOnTeleport()
 
     local leftSuccessfully = false
-
     if tryClickExitButton() then
-        print("[Leave] Клик по кнопке выхода, жду 5с...")
         local t0 = tick()
         while tick() - t0 < 5 do
             task.wait(0.5)
-            if game.PlaceId ~= ANIMAL_SIM_PLACE_ID then
-                leftSuccessfully = true
-                break
-            end
+            if game.PlaceId ~= ANIMAL_SIM_PLACE_ID then leftSuccessfully = true; break end
         end
     end
 
     if not leftSuccessfully then
-        print("[Leave] Пробую TeleportAsync...")
         pcall(function()
             local opts = Instance.new("TeleportOptions")
             Teleport:TeleportAsync(ANIMAL_SIM_PLACE_ID, { player }, opts)
         end)
         task.wait(3)
-        if game.PlaceId == ANIMAL_SIM_PLACE_ID then
-            leftSuccessfully = true
-        end
+        if game.PlaceId == ANIMAL_SIM_PLACE_ID then leftSuccessfully = true end
     end
 
     if not leftSuccessfully then
-        print("[Leave] Пробую Teleport...")
         pcall(function() Teleport:Teleport(ANIMAL_SIM_PLACE_ID, player) end)
         task.wait(3)
-        if game.PlaceId == ANIMAL_SIM_PLACE_ID then
-            leftSuccessfully = true
-        end
+        if game.PlaceId == ANIMAL_SIM_PLACE_ID then leftSuccessfully = true end
     end
 
     if not leftSuccessfully then
-        warn("[Leave] Не удалось телепортироваться — перезапускаю скрипт")
         state.rejoining = false
         start()
         return false
     end
 
-    task.delay(15, function()
-        if state.rejoining then state.rejoining = false end
-    end)
+    task.delay(15, function() if state.rejoining then state.rejoining = false end end)
     return true
 end
 
 -- ============================================================
---  МОНИТОР WAVE (триггер: "Wave 4/7")
+--  МОНИТОР WAVE (только safety: WaveBar исчез > 5с)
 -- ============================================================
 local function getWaveLabel()
     local pg = player:FindFirstChild("PlayerGui")
@@ -728,26 +695,51 @@ local function waveMonitor()
                 if (tick() - labelNil) > WAVE_LABEL_NIL_GRACE
                    and not state.rejoining and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
                     lastAttempt = tick()
-                    print("[Wave] WaveBar исчез на >" .. WAVE_LABEL_NIL_GRACE .. "с — рестарт")
+                    print("[Wave] WaveBar исчез > " .. WAVE_LABEL_NIL_GRACE .. "с — рестарт")
                     fullRestartCycle("Wave label пропал")
                 end
             else
                 labelNil = 0
-                local text = ""
-                pcall(function() text = label.Text or "" end)
-
-                -- ЕДИНСТВЕННЫЙ триггер — "Wave 4/7"
-                if string.find(text, WAVE_RESET_STRING, 1, true) then
-                    if not state.rejoining and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
-                        lastAttempt = tick()
-                        print(("[Wave] Найдено %q (триггер %q) — рестарт")
-                            :format(text, WAVE_RESET_STRING))
-                        fullRestartCycle(("WaveBar: %q"):format(text))
-                    end
-                end
             end
         end
         task.wait(sleepFor)
+    end
+end
+
+-- ============================================================
+--  МОНИТОР FIRE CRYSTAL (сканирует PlayerGui)
+-- ============================================================
+local function findFireCrystalText()
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    local needle = string.lower(FIRE_CRYSTAL_STRING)
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiObject") then
+            local ok, txt = pcall(function() return d.Text end)
+            if ok and type(txt) == "string" then
+                if string.find(string.lower(txt), needle, 1, true) then
+                    return d, txt
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function fireCrystalMonitor()
+    local lastAttempt = 0
+    while true do
+        if FIRE_CRYSTAL_MONITOR_ENABLED and not state.rejoining
+           and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
+            local found, txt = findFireCrystalText()
+            if found then
+                print(("[FireCrystal] Найдено %q в %s — рестарт")
+                    :format(txt or "", found:GetFullName()))
+                lastAttempt = tick()
+                fullRestartCycle(("FireCrystal: %q"):format(txt or ""))
+            end
+        end
+        task.wait(FIRE_CRYSTAL_CHECK_DELAY)
     end
 end
 
@@ -791,11 +783,8 @@ end
 local function textMatchesBraziers(text)
     if not text or text == "" then return false end
     local lower = string.lower(text)
-    if string.find(lower, BRAZIER_BASE_STRING, 1, true)
-       and string.find(text, BRAZIER_PROGRESS_STRING, 1, true) then
-        return true
-    end
-    return false
+    return string.find(lower, BRAZIER_BASE_STRING, 1, true) ~= nil
+       and string.find(text, BRAZIER_PROGRESS_STRING, 1, true) ~= nil
 end
 
 local function findBrazierText()
@@ -824,19 +813,14 @@ end
 local function handleBraziers()
     if state.rejoining or state.atPickup then return false end
     state.atPickup = true
-    print("[Braziers] Найдено 'Light the braziers 0/3' — запускаю сценарий")
+    print("[Braziers] Найдено 'Light the braziers 0/3'")
 
     local char = player.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
-    if not root then
-        state.atPickup = false
-        return false
-    end
+    if not root then state.atPickup = false; return false end
 
     local switches
-    pcall(function()
-        switches = workspace.DungeonMap.Ice.Goals.Switches
-    end)
+    pcall(function() switches = workspace.DungeonMap.Ice.Goals.Switches end)
     if not switches then
         warn("[Braziers] workspace.DungeonMap.Ice.Goals.Switches не найден")
         state.atPickup = false
@@ -855,37 +839,26 @@ local function handleBraziers()
     for i, prompt in ipairs(prompts) do
         local pos = getPromptPosition(prompt)
         if pos then
-            print(("[Braziers] %d/%d — пауза %.1fс перед телепортом")
-                :format(i, #prompts, BRAZIER_BEFORE_TP_WAIT))
             task.wait(BRAZIER_BEFORE_TP_WAIT)
-
             root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
             root.AssemblyLinearVelocity  = Vector3.zero
             root.AssemblyAngularVelocity = Vector3.zero
             task.wait(BRAZIER_TP_DELAY)
-
             local fired = pcall(function() fireproximityprompt(prompt) end)
-            print(("[Braziers] %d/%d %s | fired=%s")
-                :format(i, #prompts, prompt:GetFullName(), tostring(fired)))
+            print(("[Braziers] %d/%d | fired=%s"):format(i, #prompts, tostring(fired)))
             task.wait(BRAZIER_POST_FIRE_WAIT)
-        else
-            warn(("[Braziers] Не смог получить позицию для %s"):format(prompt:GetFullName()))
         end
     end
 
-    print(("[Braziers] Все зажжены — жду %.1fс перед телепортом к Build[125]")
-        :format(BRAZIER_POST_LIGHT_WAIT))
     task.wait(BRAZIER_POST_LIGHT_WAIT)
 
-    local buildIndex = 125
     local buildChild
     pcall(function()
-        buildChild = workspace.DungeonMap.Ice.Area2Build.Build:GetChildren()[buildIndex]
+        buildChild = workspace.DungeonMap.Ice.Area2Build.Build:GetChildren()[125]
     end)
     if buildChild then
         local pos
-        if buildChild:IsA("BasePart") then
-            pos = buildChild.Position
+        if buildChild:IsA("BasePart") then pos = buildChild.Position
         else
             local ok, pivot = pcall(function() return buildChild:GetPivot() end)
             if ok and pivot then pos = pivot.Position end
@@ -894,9 +867,7 @@ local function handleBraziers()
             root.CFrame = CFrame.new(pos + Vector3.new(0, 5, 0))
             root.AssemblyLinearVelocity  = Vector3.zero
             root.AssemblyAngularVelocity = Vector3.zero
-            print(("[Braziers] Телепорт к Build[%d]: %s"):format(buildIndex, buildChild:GetFullName()))
-        else
-            warn("[Braziers] Не смог получить позицию Build[125]")
+            print("[Braziers] Телепорт к Build[125]")
         end
     else
         warn("[Braziers] Build[125] не найден")
@@ -904,7 +875,7 @@ local function handleBraziers()
 
     task.wait(BRAZIER_FINAL_WAIT)
     state.atPickup = false
-    print("[Braziers] Сценарий завершён — продолжаю атаку NPC")
+    print("[Braziers] Готово — продолжаю атаку")
     return true
 end
 
@@ -928,19 +899,16 @@ end
 --  МОНИТОР КОЛИЧЕСТВА ИГРОКОВ
 -- ============================================================
 local function playerCountMonitor()
-    local lastAttempt = 0
-    local rejoiningSince = 0
+    local lastAttempt, rejoiningSince = 0, 0
     while true do
         if state.rejoining then
             if rejoiningSince == 0 then rejoiningSince = tick() end
             if (tick() - rejoiningSince) > REJOINING_TIMEOUT then
-                warn("[Players] state.rejoining висит >30с — сброс")
+                warn("[Players] state.rejoining > 30с — сброс")
                 state.rejoining = false
                 rejoiningSince = 0
             end
-        else
-            rejoiningSince = 0
-        end
+        else rejoiningSince = 0 end
 
         if PLAYER_COUNT_MONITOR_ENABLED and not state.rejoining
            and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
@@ -948,10 +916,10 @@ local function playerCountMonitor()
             if #plrs > MAX_PLAYERS_IN_DUNGEON then
                 local names = {}
                 for _, p in ipairs(plrs) do table.insert(names, p.Name) end
-                print(("[Players] %d игроков (%s) > %d — выход в основную игру")
-                    :format(#plrs, table.concat(names, ", "), MAX_PLAYERS_IN_DUNGEON))
+                print(("[Players] %d игроков (%s) — выход")
+                    :format(#plrs, table.concat(names, ", ")))
                 lastAttempt = tick()
-                leaveToMainGame(("В данже %d игроков"):format(#plrs))
+                leaveToMainGame(("В данже %d"):format(#plrs))
             end
         end
         task.wait(PLAYER_COUNT_CHECK_DELAY)
@@ -988,7 +956,7 @@ local function runAnimalSimMode()
             print("[AnimalSim] Жму Start")
             clickGuiButton(startBtn)
         else
-            warn("[AnimalSim] Кнопка Start не найдена")
+            warn("[AnimalSim] Start не найдена")
         end
     end)
 end
@@ -1013,7 +981,8 @@ local function runDungeonMode()
     task.spawn(function()
         waitForFullLoad(LOAD_STARTUP_DELAY_DUNGEON)
         if state.rejoining then return end
-        task.spawn(waveMonitor)
+        task.spawn(waveMonitor)          -- safety: WaveBar исчез
+        task.spawn(fireCrystalMonitor)   -- reset: Find the fire crystal
         task.spawn(npcMonitor)
         task.spawn(brazierMonitor)
         task.spawn(playerCountMonitor)
@@ -1025,14 +994,11 @@ end
 --  START
 -- ============================================================
 getgenv().HoverToggle = {
-    start = start,
-    stop = stop,
-    restart = fullRestartCycle,
-    leave = leaveToMainGame,
+    start = start, stop = stop, restart = fullRestartCycle, leave = leaveToMainGame,
     selectDungeonType = selectDungeonType,
     handleBraziers = handleBraziers,
-    state = state,
-    isAnimalSim = IS_ANIMAL_SIM,
+    findFireCrystalText = findFireCrystalText,
+    state = state, isAnimalSim = IS_ANIMAL_SIM,
 }
 
 startAntiAfk()
