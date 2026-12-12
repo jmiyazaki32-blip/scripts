@@ -5,6 +5,7 @@
 --  • Reset по: NPC отсутствует
 --  • Braziers: "Light the braziers 0/3" → свитчи → Build[125]
 --  • PlayerCount > 1 → выход
+--  • VIP-сервер: перед стартом данжа заходит на указанный VIP-сервер
 -- ============================================================
 
 local Players     = game:GetService("Players")
@@ -33,6 +34,9 @@ print(("[Init] PlaceId=%d | режим: %s"):format(game.PlaceId, IS_ANIMAL_SIM 
 -- === ССЫЛКА ===
 local LOADER_URL  = "https://raw.githubusercontent.com/jmiyazaki32-blip/scripts/refs/heads/main/as.lua"
 local LOADER_CODE = ""
+
+-- === VIP-СЕРВЕР ===
+local VIP_ACCESS_CODE = "1cef346df6d76d4a8f9aad862a64b240" -- из ссылки share?code=...
 
 -- === ХОВЕР ===
 local HEIGHT_ABOVE   = 6.5
@@ -932,6 +936,46 @@ end
 local function runAnimalSimMode()
     print("[AnimalSim] Режим Animal Simulator")
     task.spawn(function()
+        -- === VIP-СЕРВЕР: телепортируемся только один раз за сессию ===
+        if not getgenv().VipTeleportCompleted then
+            print("[VIP] Телепортируюсь на VIP-сервер...")
+            local placeId = game.PlaceId
+            local options = Instance.new("TeleportOptions")
+            options.ReservedServerAccessCode = VIP_ACCESS_CODE
+
+            -- Ставим очередь, которая установит флаг и загрузит скрипт после телепорта
+            local loaderStr = buildLoaderString()
+            if loaderStr then
+                local queueCode = string.format([[
+                    getgenv().VipTeleportCompleted = true
+                    %s
+                ]], loaderStr)
+                local queued = false
+                if type(queue_on_teleport) == "function" then
+                    pcall(function() queue_on_teleport(queueCode); queued = true end)
+                elseif syn and type(syn.queue_on_teleport) == "function" then
+                    pcall(function() syn.queue_on_teleport(queueCode); queued = true end)
+                elseif fluxus and type(fluxus.queue_on_teleport) == "function" then
+                    pcall(function() fluxus.queue_on_teleport(queueCode); queued = true end)
+                end
+                if not queued then
+                    warn("[VIP] queue_on_teleport недоступен — скрипт не загрузится автоматически")
+                end
+            end
+
+            local success, err = pcall(function()
+                Teleport:TeleportAsync(placeId, {player}, options)
+            end)
+            if not success then
+                warn("[VIP] TeleportAsync failed: " .. tostring(err))
+                pcall(function()
+                    Teleport:Teleport(placeId, player, options)
+                end)
+            end
+            return -- Выходим, скрипт продолжит после телепортации
+        end
+
+        -- === ДАЛЬШЕ ОБЫЧНАЯ ЛОГИКА ANIMAL SIM ===
         waitForFullLoad(LOAD_STARTUP_DELAY_ANIMAL)
         task.wait(ANIMAL_SIM_POST_WAIT)
         setupQueueOnTeleport()
