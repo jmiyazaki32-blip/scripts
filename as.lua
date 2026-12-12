@@ -1,11 +1,11 @@
 -- ============================================================
 --  Animal Sim + Данж
---  • Reset по: "Find the fire crystal" (в любом месте PlayerGui)
+--  • Reset по: "Find the fire crystal"
 --  • Reset по: WaveBar исчез > 5с
 --  • Reset по: NPC отсутствует
 --  • Braziers: "Light the braziers 0/3" → свитчи → Build[125]
 --  • PlayerCount > 1 → выход
---  • VIP-сервер: перед стартом данжа заходит на указанный VIP-сервер
+--  • Если на VIP-сервере — возврат на тот же VIP после ресета
 -- ============================================================
 
 local Players     = game:GetService("Players")
@@ -35,9 +35,6 @@ print(("[Init] PlaceId=%d | режим: %s"):format(game.PlaceId, IS_ANIMAL_SIM 
 local LOADER_URL  = "https://raw.githubusercontent.com/jmiyazaki32-blip/scripts/refs/heads/main/as.lua"
 local LOADER_CODE = ""
 
--- === VIP-СЕРВЕР ===
-local VIP_ACCESS_CODE = "1cef346df6d76d4a8f9aad862a64b240" -- из ссылки share?code=...
-
 -- === ХОВЕР ===
 local HEIGHT_ABOVE   = 6.5
 local RESELECT_DELAY = 0.2
@@ -58,14 +55,14 @@ local WEAPON_OFFSET_Y  = 3
 local FIREBALL_NAME        = "Fireball"
 local FIREBALL_EQUIP_RETRY = 0.2
 
--- === WAVE SAFETY (WaveBar исчез > 5с → рестарт) ===
+-- === WAVE SAFETY ===
 local WAVE_MONITOR_ENABLED  = true
 local WAVE_CHECK_DELAY      = 0.5
 local WAVE_RECHECK_DELAY    = 0.15
 local WAVE_LABEL_NIL_GRACE  = 5.0
 local REJOIN_RETRY_COOLDOWN = 5.0
 
--- === FIRE CRYSTAL (триггер рестарта в любом месте PlayerGui) ===
+-- === FIRE CRYSTAL ===
 local FIRE_CRYSTAL_MONITOR_ENABLED = true
 local FIRE_CRYSTAL_STRING          = "Find the fire crystal"
 local FIRE_CRYSTAL_CHECK_DELAY     = 0.5
@@ -133,6 +130,16 @@ state.lastWeaponTime = state.lastWeaponTime or 0
 state.rejoining      = state.rejoining      or false
 getgenv().HoverTargetState = state
 
+-- === ЗАПОМИНАЕМ VIP-СЕРВЕР (если уже на нём) ===
+local isOnVip = (game.PrivateServerId ~= "" and game.PrivateServerId ~= nil)
+if isOnVip then
+    getgenv().SavedVipJobId = game.JobId
+    getgenv().SavedVipPlaceId = game.PlaceId
+    print(("[VIP] Обнаружен VIP-сервер. JobId=%s сохранён для возврата."):format(game.JobId))
+else
+    print("[VIP] Публичный сервер. Автоматический заход на VIP невозможен с клиента.")
+end
+
 local function getNPC() return workspace:FindFirstChild("NPC") end
 
 -- ============================================================
@@ -141,7 +148,6 @@ local function getNPC() return workspace:FindFirstChild("NPC") end
 local function clickAt(x, y)
     local done = false
     local pos = Vector2.new(x, y)
-
     pcall(function()
         VirtualUser:CaptureController()
         VirtualUser:Button1Down(pos)
@@ -149,19 +155,16 @@ local function clickAt(x, y)
         VirtualUser:Button1Up(pos)
         done = true
     end)
-
     pcall(function()
         VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
         task.wait(0.03)
         VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
         done = true
     end)
-
     pcall(function()
         if type(mousemove) == "function" then mousemove(x, y); task.wait(0.02) end
         if type(mouse1click) == "function" then mouse1click(); done = true end
     end)
-
     return done
 end
 
@@ -534,14 +537,12 @@ local function selectDungeonType()
         warn("[Dungeon] Panel не найден")
         return false
     end
-
     local txt = getSlotText(panel)
     if not txt then
         warn("[Dungeon] Слот " .. DUNGEON_SLOT_INDEX .. " без .Text")
         return false
     end
     print(("[Dungeon] Слот[%d] = %q"):format(DUNGEON_SLOT_INDEX, txt))
-
     if string.find(txt, DUNGEON_GOOD_STRING, 1, true) then
         print(("[Dungeon] Уже %s"):format(DUNGEON_GOOD_STRING))
         return true
@@ -550,13 +551,11 @@ local function selectDungeonType()
         print(("[Dungeon] Слот не %s — оставляю"):format(DUNGEON_BAD_STRING))
         return true
     end
-
     local nextBtn = panel:FindFirstChild("Next")
     if not nextBtn then
         warn("[Dungeon] Next не найдена")
         return false
     end
-
     print(("[Dungeon] %s → листаю до %s"):format(DUNGEON_BAD_STRING, DUNGEON_GOOD_STRING))
     for i = 1, DUNGEON_MAX_NEXT_CLICKS do
         clickGuiButton(nextBtn)
@@ -573,7 +572,7 @@ local function selectDungeonType()
 end
 
 -- ============================================================
---  RESET → TELEPORT
+--  RESET → TELEPORT (с возвратом на VIP, если он был)
 -- ============================================================
 local function fullRestartCycle(reason)
     if state.rejoining then return false end
@@ -591,6 +590,26 @@ local function fullRestartCycle(reason)
         task.wait(1)
     end
 
+    -- === ВОЗВРАТ НА VIP (если был сохранён) ===
+    if getgenv().SavedVipJobId and getgenv().SavedVipPlaceId == ANIMAL_SIM_PLACE_ID then
+        print(("[Restart] Возврат на VIP-сервер (JobId=%s)"):format(getgenv().SavedVipJobId))
+        local ok = pcall(function()
+            Teleport:TeleportToPlaceInstance(ANIMAL_SIM_PLACE_ID, getgenv().SavedVipJobId, player)
+        end)
+        if ok then
+            task.delay(15, function()
+                if state.rejoining then
+                    warn("[Restart] Возврат на VIP не удался — сброс флага")
+                    state.rejoining = false
+                end
+            end)
+            return true
+        end
+        warn("[Restart] TeleportToPlaceInstance (VIP) не сработал, пробую обычный телепорт")
+    end
+
+    -- === ОБЫЧНЫЙ ТЕЛЕПОРТ (если VIP не было) ===
+    print("[Restart] Обычный телепорт в Animal Simulator")
     local ok = pcall(function()
         local opts = Instance.new("TeleportOptions")
         Teleport:TeleportAsync(ANIMAL_SIM_PLACE_ID, { player }, opts)
@@ -650,6 +669,17 @@ local function leaveToMainGame(reason)
     end
 
     if not leftSuccessfully then
+        -- Сначала пробуем вернуться на VIP, если он был
+        if getgenv().SavedVipJobId and getgenv().SavedVipPlaceId == ANIMAL_SIM_PLACE_ID then
+            pcall(function()
+                Teleport:TeleportToPlaceInstance(ANIMAL_SIM_PLACE_ID, getgenv().SavedVipJobId, player)
+            end)
+            task.wait(3)
+            if game.PlaceId == ANIMAL_SIM_PLACE_ID then leftSuccessfully = true end
+        end
+    end
+
+    if not leftSuccessfully then
         pcall(function()
             local opts = Instance.new("TeleportOptions")
             Teleport:TeleportAsync(ANIMAL_SIM_PLACE_ID, { player }, opts)
@@ -675,7 +705,7 @@ local function leaveToMainGame(reason)
 end
 
 -- ============================================================
---  МОНИТОР WAVE (только safety: WaveBar исчез > 5с)
+--  МОНИТОР WAVE (safety)
 -- ============================================================
 local function getWaveLabel()
     local pg = player:FindFirstChild("PlayerGui")
@@ -711,7 +741,7 @@ local function waveMonitor()
 end
 
 -- ============================================================
---  МОНИТОР FIRE CRYSTAL (сканирует PlayerGui)
+--  МОНИТОР FIRE CRYSTAL
 -- ============================================================
 local function findFireCrystalText()
     local pg = player:FindFirstChild("PlayerGui")
@@ -936,46 +966,6 @@ end
 local function runAnimalSimMode()
     print("[AnimalSim] Режим Animal Simulator")
     task.spawn(function()
-        -- === VIP-СЕРВЕР: телепортируемся только один раз за сессию ===
-        if not getgenv().VipTeleportCompleted then
-            print("[VIP] Телепортируюсь на VIP-сервер...")
-            local placeId = game.PlaceId
-            local options = Instance.new("TeleportOptions")
-            options.ReservedServerAccessCode = VIP_ACCESS_CODE
-
-            -- Ставим очередь, которая установит флаг и загрузит скрипт после телепорта
-            local loaderStr = buildLoaderString()
-            if loaderStr then
-                local queueCode = string.format([[
-                    getgenv().VipTeleportCompleted = true
-                    %s
-                ]], loaderStr)
-                local queued = false
-                if type(queue_on_teleport) == "function" then
-                    pcall(function() queue_on_teleport(queueCode); queued = true end)
-                elseif syn and type(syn.queue_on_teleport) == "function" then
-                    pcall(function() syn.queue_on_teleport(queueCode); queued = true end)
-                elseif fluxus and type(fluxus.queue_on_teleport) == "function" then
-                    pcall(function() fluxus.queue_on_teleport(queueCode); queued = true end)
-                end
-                if not queued then
-                    warn("[VIP] queue_on_teleport недоступен — скрипт не загрузится автоматически")
-                end
-            end
-
-            local success, err = pcall(function()
-                Teleport:TeleportAsync(placeId, {player}, options)
-            end)
-            if not success then
-                warn("[VIP] TeleportAsync failed: " .. tostring(err))
-                pcall(function()
-                    Teleport:Teleport(placeId, player, options)
-                end)
-            end
-            return -- Выходим, скрипт продолжит после телепортации
-        end
-
-        -- === ДАЛЬШЕ ОБЫЧНАЯ ЛОГИКА ANIMAL SIM ===
         waitForFullLoad(LOAD_STARTUP_DELAY_ANIMAL)
         task.wait(ANIMAL_SIM_POST_WAIT)
         setupQueueOnTeleport()
@@ -1025,8 +1015,8 @@ local function runDungeonMode()
     task.spawn(function()
         waitForFullLoad(LOAD_STARTUP_DELAY_DUNGEON)
         if state.rejoining then return end
-        task.spawn(waveMonitor)          -- safety: WaveBar исчез
-        task.spawn(fireCrystalMonitor)   -- reset: Find the fire crystal
+        task.spawn(waveMonitor)
+        task.spawn(fireCrystalMonitor)
         task.spawn(npcMonitor)
         task.spawn(brazierMonitor)
         task.spawn(playerCountMonitor)
