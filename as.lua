@@ -1,11 +1,11 @@
 -- ============================================================
 --  Animal Sim + Данж
---  • Reset по: "Find the fire crystal"
+--  • Reset по: "Find the fire crystal" (в любом месте PlayerGui)
 --  • Reset по: WaveBar исчез > 5с
---  • Reset по: NPC отсутствует
+--  • Reset по: NPC отсутствует / не появился
 --  • Braziers: "Light the braziers 0/3" → свитчи → Build[125]
---  • PlayerCount > 1 → выход
---  • Если на VIP-сервере — возврат на тот же VIP после ресета
+--  • В данже >1 игрока → телепорт в основную игру (Animal Simulator 5712833750)
+--  • Авто-переключение цели: если текущий NPC умер (Health <= 0) → ищем живого
 -- ============================================================
 
 local Players     = game:GetService("Players")
@@ -26,12 +26,13 @@ if not player then
     print("[Init] LocalPlayer:", player.Name)
 end
 
--- === ИГРА ===
+-- === ОСНОВНАЯ ИГРА (Animal Simulator) ===
 local ANIMAL_SIM_PLACE_ID = 5712833750
 local IS_ANIMAL_SIM = (game.PlaceId == ANIMAL_SIM_PLACE_ID)
-print(("[Init] PlaceId=%d | режим: %s"):format(game.PlaceId, IS_ANIMAL_SIM and "ANIMAL_SIM" or "DUNGEON"))
+print(("[Init] PlaceId=%d | режим: %s")
+    :format(game.PlaceId, IS_ANIMAL_SIM and "ANIMAL_SIM" or "DUNGEON"))
 
--- === ССЫЛКА ===
+-- === ССЫЛКА НА СЕБЯ (для queue_on_teleport) ===
 local LOADER_URL  = "https://raw.githubusercontent.com/jmiyazaki32-blip/scripts/refs/heads/main/as.lua"
 local LOADER_CODE = ""
 
@@ -86,17 +87,18 @@ local BRAZIER_POST_FIRE_WAIT  = 0.3
 local BRAZIER_POST_LIGHT_WAIT = 3.0
 local BRAZIER_FINAL_WAIT      = 1.0
 
--- === PLAYER COUNT ===
+-- === PLAYER COUNT (в данже >1 игрока → в основную игру) ===
 local PLAYER_COUNT_MONITOR_ENABLED = true
 local PLAYER_COUNT_CHECK_DELAY     = 2.0
 local MAX_PLAYERS_IN_DUNGEON       = 1
 local REJOINING_TIMEOUT            = 30.0
+local LEAVE_TELEPORT_COOLDOWN      = 10.0  -- защита от спама телепорта
 
 -- === ANTI-AFK ===
 local ANTI_AFK_ENABLED  = true
 local ANTI_AFK_INTERVAL = 60.0
 
--- === ВЫБОР ДАНЖА ===
+-- === ВЫБОР ДАНЖА (Toy → Ice через Next) ===
 local TARGET_PLAYER_NAME      = "1thAprilJoke"
 local DUNGEON_SLOT_INDEX      = 7
 local DUNGEON_BAD_STRING      = "Toy"
@@ -128,17 +130,8 @@ state.atPickup       = state.atPickup       or false
 state.lastPotionTime = state.lastPotionTime or 0
 state.lastWeaponTime = state.lastWeaponTime or 0
 state.rejoining      = state.rejoining      or false
+state.lastLeaveTime  = state.lastLeaveTime  or 0
 getgenv().HoverTargetState = state
-
--- === ЗАПОМИНАЕМ VIP-СЕРВЕР (если уже на нём) ===
-local isOnVip = (game.PrivateServerId ~= "" and game.PrivateServerId ~= nil)
-if isOnVip then
-    getgenv().SavedVipJobId = game.JobId
-    getgenv().SavedVipPlaceId = game.PlaceId
-    print(("[VIP] Обнаружен VIP-сервер. JobId=%s сохранён для возврата."):format(game.JobId))
-else
-    print("[VIP] Публичный сервер. Автоматический заход на VIP невозможен с клиента.")
-end
 
 local function getNPC() return workspace:FindFirstChild("NPC") end
 
@@ -285,18 +278,39 @@ end
 -- ============================================================
 --  ХЕЛПЕРЫ ДАНЖА
 -- ============================================================
+-- ВАЖНО: цель валидна только если жива (Health > 0), есть Parent и модель в workspace
 local function isValidTarget(h)
-    if not h or not h.Parent then return false end
-    return h.Parent:IsDescendantOf(workspace)
+    if not h then return false end
+    if not h.Parent then return false end
+    if not h.Parent:IsDescendantOf(workspace) then return false end
+    if h.Health <= 0 then return false end
+    return true
 end
 
+-- Поиск ближайшего ЖИВОГО NPC
 local function findBestHumanoid()
     local npc = getNPC()
     if not npc then return nil end
-    local best, bestHP
+    local char = player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local myPos = root and root.Position
+
+    local best, bestScore
     for _, d in ipairs(npc:GetDescendants()) do
-        if d:IsA("Humanoid") and d.Parent and d.Parent:IsDescendantOf(workspace) then
-            if not bestHP or d.Health > bestHP then best, bestHP = d, d.Health end
+        if d:IsA("Humanoid") and d.Parent and d.Parent:IsDescendantOf(workspace) and d.Health > 0 then
+            local score
+            if myPos then
+                local m = d.Parent
+                local pos = m.PrimaryPart and m.PrimaryPart.Position
+                            or (m:FindFirstChild("HumanoidRootPart") and m.HumanoidRootPart.Position)
+                            or m:GetPivot().Position
+                score = (pos - myPos).Magnitude
+            else
+                score = d.Health
+            end
+            if not bestScore or score < bestScore then
+                best, bestScore = d, score
+            end
         end
     end
     return best
@@ -306,7 +320,10 @@ local function setTarget(h)
     state.humanoid = h
     state.target   = h and h.Parent or nil
     if state.target then
-        print(("[Hover] Цель: %s (HP %d/%d)"):format(state.target:GetFullName(), h.Health, h.MaxHealth))
+        print(("[Hover] Цель: %s (HP %d/%d)")
+            :format(state.target:GetFullName(), h.Health, h.MaxHealth))
+    else
+        print("[Hover] Цель сброшена")
     end
 end
 
@@ -366,11 +383,16 @@ end
 -- ============================================================
 local function watchLoop()
     while state.enabled do
+        -- Если текущая цель умерла/исчезла — ищем новую
         if not isValidTarget(state.humanoid) then
             setTarget(nil)
+            -- Ждём живого NPC (без спама ошибок в консоль)
             while state.enabled and not isValidTarget(state.humanoid) do
                 local h = findBestHumanoid()
-                if isValidTarget(h) then setTarget(h); break end
+                if isValidTarget(h) then
+                    setTarget(h)
+                    break
+                end
                 task.wait(RESELECT_DELAY)
             end
         end
@@ -543,6 +565,7 @@ local function selectDungeonType()
         return false
     end
     print(("[Dungeon] Слот[%d] = %q"):format(DUNGEON_SLOT_INDEX, txt))
+
     if string.find(txt, DUNGEON_GOOD_STRING, 1, true) then
         print(("[Dungeon] Уже %s"):format(DUNGEON_GOOD_STRING))
         return true
@@ -572,7 +595,7 @@ local function selectDungeonType()
 end
 
 -- ============================================================
---  RESET → TELEPORT (с возвратом на VIP, если он был)
+--  RESET → TELEPORT в основную игру (Animal Simulator)
 -- ============================================================
 local function fullRestartCycle(reason)
     if state.rejoining then return false end
@@ -590,26 +613,7 @@ local function fullRestartCycle(reason)
         task.wait(1)
     end
 
-    -- === ВОЗВРАТ НА VIP (если был сохранён) ===
-    if getgenv().SavedVipJobId and getgenv().SavedVipPlaceId == ANIMAL_SIM_PLACE_ID then
-        print(("[Restart] Возврат на VIP-сервер (JobId=%s)"):format(getgenv().SavedVipJobId))
-        local ok = pcall(function()
-            Teleport:TeleportToPlaceInstance(ANIMAL_SIM_PLACE_ID, getgenv().SavedVipJobId, player)
-        end)
-        if ok then
-            task.delay(15, function()
-                if state.rejoining then
-                    warn("[Restart] Возврат на VIP не удался — сброс флага")
-                    state.rejoining = false
-                end
-            end)
-            return true
-        end
-        warn("[Restart] TeleportToPlaceInstance (VIP) не сработал, пробую обычный телепорт")
-    end
-
-    -- === ОБЫЧНЫЙ ТЕЛЕПОРТ (если VIP не было) ===
-    print("[Restart] Обычный телепорт в Animal Simulator")
+    print("[Restart] Телепорт в Animal Simulator")
     local ok = pcall(function()
         local opts = Instance.new("TeleportOptions")
         Teleport:TeleportAsync(ANIMAL_SIM_PLACE_ID, { player }, opts)
@@ -628,7 +632,7 @@ local function fullRestartCycle(reason)
 end
 
 -- ============================================================
---  LEAVE TO MAIN
+--  ВЫХОД В ОСНОВНУЮ ИГРУ (>1 игрока в данже)
 -- ============================================================
 local function tryClickExitButton()
     local pg = player:FindFirstChild("PlayerGui")
@@ -654,53 +658,62 @@ end
 
 local function leaveToMainGame(reason)
     if state.rejoining then return false end
+    -- Защита от спама телепорта
+    if (tick() - state.lastLeaveTime) < LEAVE_TELEPORT_COOLDOWN then
+        return false
+    end
+    state.lastLeaveTime = tick()
     state.rejoining = true
-    print(("[Leave] %s"):format(reason or ">1 игрока"))
+    print(("[Leave] %s — выходим в Animal Simulator"):format(reason or ">1 игрока"))
     pcall(stop)
     setupQueueOnTeleport()
 
     local leftSuccessfully = false
+
+    -- 1) Клик по кнопке выхода, если есть
     if tryClickExitButton() then
         local t0 = tick()
         while tick() - t0 < 5 do
             task.wait(0.5)
-            if game.PlaceId ~= ANIMAL_SIM_PLACE_ID then leftSuccessfully = true; break end
+            if game.PlaceId ~= ANIMAL_SIM_PLACE_ID then
+                leftSuccessfully = true
+                break
+            end
         end
     end
 
-    if not leftSuccessfully then
-        -- Сначала пробуем вернуться на VIP, если он был
-        if getgenv().SavedVipJobId and getgenv().SavedVipPlaceId == ANIMAL_SIM_PLACE_ID then
-            pcall(function()
-                Teleport:TeleportToPlaceInstance(ANIMAL_SIM_PLACE_ID, getgenv().SavedVipJobId, player)
-            end)
-            task.wait(3)
-            if game.PlaceId == ANIMAL_SIM_PLACE_ID then leftSuccessfully = true end
-        end
-    end
-
+    -- 2) TeleportAsync в Animal Simulator
     if not leftSuccessfully then
         pcall(function()
             local opts = Instance.new("TeleportOptions")
             Teleport:TeleportAsync(ANIMAL_SIM_PLACE_ID, { player }, opts)
         end)
         task.wait(3)
-        if game.PlaceId == ANIMAL_SIM_PLACE_ID then leftSuccessfully = true end
+        if game.PlaceId == ANIMAL_SIM_PLACE_ID then
+            leftSuccessfully = true
+        end
     end
 
+    -- 3) Классический Teleport
     if not leftSuccessfully then
         pcall(function() Teleport:Teleport(ANIMAL_SIM_PLACE_ID, player) end)
         task.wait(3)
-        if game.PlaceId == ANIMAL_SIM_PLACE_ID then leftSuccessfully = true end
+        if game.PlaceId == ANIMAL_SIM_PLACE_ID then
+            leftSuccessfully = true
+        end
     end
 
+    -- 4) Не удалось — возобновляем скрипт, чтобы не висел мёртвым
     if not leftSuccessfully then
+        warn("[Leave] Не удалось телепортироваться — возобновляю фарм")
         state.rejoining = false
         start()
         return false
     end
 
-    task.delay(15, function() if state.rejoining then state.rejoining = false end end)
+    task.delay(15, function()
+        if state.rejoining then state.rejoining = false end
+    end)
     return true
 end
 
@@ -930,7 +943,7 @@ local function brazierMonitor()
 end
 
 -- ============================================================
---  МОНИТОР КОЛИЧЕСТВА ИГРОКОВ
+--  МОНИТОР КОЛИЧЕСТВА ИГРОКОВ (в данже >1 → основная игра)
 -- ============================================================
 local function playerCountMonitor()
     local lastAttempt, rejoiningSince = 0, 0
@@ -942,18 +955,22 @@ local function playerCountMonitor()
                 state.rejoining = false
                 rejoiningSince = 0
             end
-        else rejoiningSince = 0 end
+        else
+            rejoiningSince = 0
+        end
 
         if PLAYER_COUNT_MONITOR_ENABLED and not state.rejoining
            and (tick() - lastAttempt) > REJOIN_RETRY_COOLDOWN then
+            -- Список всех игроков в текущей игре (в данже)
             local plrs = Players:GetPlayers()
-            if #plrs > MAX_PLAYERS_IN_DUNGEON then
+            local count = #plrs
+            if count > MAX_PLAYERS_IN_DUNGEON then
                 local names = {}
                 for _, p in ipairs(plrs) do table.insert(names, p.Name) end
-                print(("[Players] %d игроков (%s) — выход")
-                    :format(#plrs, table.concat(names, ", ")))
+                print(("[Players] %d игроков (%s) > %d — выход в Animal Simulator")
+                    :format(count, table.concat(names, ", "), MAX_PLAYERS_IN_DUNGEON))
                 lastAttempt = tick()
-                leaveToMainGame(("В данже %d"):format(#plrs))
+                leaveToMainGame(("В данже %d игроков"):format(count))
             end
         end
         task.wait(PLAYER_COUNT_CHECK_DELAY)
