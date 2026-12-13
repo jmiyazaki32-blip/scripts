@@ -44,12 +44,12 @@ local CLICK_ENABLED  = true
 
 -- === ПИКАПЫ ===
 local LOW_HP_PERCENT  = 0.30
-local POTION_DURATION = 1.0
-local POTION_COOLDOWN = 3.0
+local POTION_DURATION = 0.3
+local POTION_COOLDOWN = 0.3
 local POTION_OFFSET_Y = 3
 local WEAPON_ENABLED   = true
-local WEAPON_DURATION  = 1.0
-local WEAPON_COOLDOWN  = 5.0
+local WEAPON_DURATION  = 0.3
+local WEAPON_COOLDOWN  = 0.3
 local WEAPON_OFFSET_Y  = 3
 
 -- === FIREBALL ===
