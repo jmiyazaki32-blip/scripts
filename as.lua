@@ -27,11 +27,11 @@ local CONFIG = {
     PICKUPS = {
         LOW_HP_PERCENT = 0.30,
         POTION_DURATION = 1.0,
-        POTION_COOLDOWN = 3.0,
+        POTION_COOLDOWN = 1.0,
         POTION_OFFSET_Y = 3,
         WEAPON_ENABLED = true,
         WEAPON_DURATION = 1.0,
-        WEAPON_COOLDOWN = 5.0,
+        WEAPON_COOLDOWN = 1.0,
         WEAPON_OFFSET_Y = 3,
     },
 
