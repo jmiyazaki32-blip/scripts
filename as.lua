@@ -3,14 +3,15 @@
 --  • CONFIG вверху, DEBUG-логирование
 --  • Мгновенное переключение цели при Humanoid.Health == 0
 --  • Телепорт в Animal Simulator (5712833750) при >1 игроке:
---      каскад из 3+ методов (TeleportAsync → Teleport → TeleportToPlaceInstance)
+--      каскад методов + вход на маленький (малоигровой) сервер
+--  • Ник не хардкодится
 --  • TeleportInitFailed, защита от спама телепортом
 --  • Без VIP-серверов
 -- ============================================================
 
 -- === CONFIG ===
 local CONFIG = {
-    DEBUG = false, -- true = подробные логи в консоль
+    DEBUG = false,
 
     GAME = {
         ANIMAL_SIM_PLACE_ID = 5712833750,
@@ -89,7 +90,6 @@ local CONFIG = {
     },
 
     DUNGEON_SELECT = {
-        TARGET_PLAYER_NAME = "1thAprilJoke",
         SLOT_INDEX = 7,
         BAD_STRING = "Toy",
         GOOD_STRING = "Ice",
@@ -110,7 +110,16 @@ local CONFIG = {
     TELEPORT = {
         REJOINING_TIMEOUT = 30.0,
         RETRY_COOLDOWN = 5.0,
-        METHOD_TIMEOUT = 5.0,   -- сколько ждать каждый метод
+        METHOD_TIMEOUT = 5.0,
+    },
+
+    -- === МАЛЕНЬКИЙ СЕРВЕР (в Animal Simulator) ===
+    SMALL_SERVER = {
+        ENABLED = true,
+        MAX_PLAYERS_ON_SERVER = 3,  -- "маленький" = <= этого числа игроков
+        API_TIMEOUT = 5.0,          -- таймаут HTTP-запроса к API Roblox
+        RETRY_ON_LARGE = true,      -- если попали на большой — искать маленький
+        REJOIN_DELAY = 2.0,         -- пауза перед повторным поиском
     },
 }
 
@@ -132,6 +141,7 @@ local UIS         = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
 local VIM         = game:GetService("VirtualInputManager")
 local Teleport    = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
 
 -- === LOCALPLAYER ===
 local player = Players.LocalPlayer
@@ -164,6 +174,7 @@ state.lastPotionTime = state.lastPotionTime or 0
 state.lastWeaponTime = state.lastWeaponTime or 0
 state.rejoining      = state.rejoining      or false
 state.lastLeaveTime  = state.lastLeaveTime  or 0
+state.smallServerSearching = state.smallServerSearching or false
 getgenv().AutoFarmState = state
 
 local function getNPC() return workspace:FindFirstChild("NPC") end
@@ -178,7 +189,7 @@ safeCall(function()
     end)
 end)
 
--- === КЛИКИ (PC + Mobile) ===
+-- === КЛИКИ ===
 local function clickAt(x, y)
     local done = false
     local pos = Vector2.new(x, y)
@@ -553,7 +564,7 @@ local function autoLoop()
     end
 end
 
--- === РЕНДЕР (ховер) ===
+-- === РЕНДЕР ===
 local lastHoverPos, lastLookPos
 local function onRender()
     if not state.enabled or state.atPickup or state.rejoining then return end
@@ -603,17 +614,30 @@ local function start()
     log("Hover ВКЛЮЧЕНО")
 end
 
--- === ВЫБОР ДАНЖА (Toy → Ice) ===
+-- === ВЫБОР ДАНЖА ===
 local DSEL = CONFIG.DUNGEON_SELECT
 
+-- Без привязки к нику: сначала PlayerGui LocalPlayer, потом перебор всех игроков
 local function getDungeonPanel()
-    local owner = Players:FindFirstChild(DSEL.TARGET_PLAYER_NAME) or player
-    if not owner then return nil end
-    local pg = owner:FindFirstChild("PlayerGui")
-    if not pg then return nil end
-    local gui = pg:FindFirstChild("DungeonPartyGui")
-    if not gui then return nil end
-    return gui:FindFirstChild("Panel")
+    local myPG = player:FindFirstChild("PlayerGui")
+    if myPG then
+        local gui = myPG:FindFirstChild("DungeonPartyGui")
+        if gui then
+            local panel = gui:FindFirstChild("Panel")
+            if panel then return panel end
+        end
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local pg = plr:FindFirstChild("PlayerGui")
+        if pg then
+            local gui = pg:FindFirstChild("DungeonPartyGui")
+            if gui then
+                local panel = gui:FindFirstChild("Panel")
+                if panel then return panel end
+            end
+        end
+    end
+    return nil
 end
 
 local function getSlotText(panel)
@@ -675,8 +699,7 @@ local function selectDungeonType()
     return false
 end
 
--- === TELEPORT: КАСКАД МЕТОДОВ ===
--- Ждёт, пока game.PlaceId сменится на целевой (или сбросится rejoining)
+-- === ТЕЛЕПОРТ: КАСКАД ===
 local function waitForPlaceChange(timeout)
     local t0 = tick()
     while tick() - t0 < timeout do
@@ -707,7 +730,91 @@ local function tryTeleport(methodName, teleportFn, timeout)
     return false
 end
 
--- === RESET → TELEPORT в Animal Simulator (для NPC/Wave/FireCrystal) ===
+-- === ПОИСК МАЛЕНЬКОГО СЕРВЕРА (через Roblox API) ===
+-- Возвращает JobId сервера с минимальным числом игроков (<= MAX_PLAYERS_ON_SERVER)
+local function findSmallServer()
+    local placeId = ANIMAL_SIM_PLACE_ID
+    local maxPlayers = CONFIG.SMALL_SERVER.MAX_PLAYERS_ON_SERVER
+    local timeout = CONFIG.SMALL_SERVER.API_TIMEOUT
+
+    local function requestServers(cursor)
+        local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100")
+            :format(placeId)
+        if cursor then url = url .. "&cursor=" .. HttpService:UrlEncode(cursor) end
+        local ok, raw = pcall(function()
+            return game:HttpGet(url, false, { ["Accept"] = "application/json" })
+        end)
+        if not ok or type(raw) ~= "string" or raw == "" then return nil end
+        local decoded
+        local ok2, d = pcall(function() return HttpService:JSONDecode(raw) end)
+        if ok2 then decoded = d end
+        return decoded
+    end
+
+    local bestJob = nil
+    local bestCount = math.huge
+    local cursor = nil
+    local pages = 0
+    local t0 = tick()
+
+    while pages < 3 and (tick() - t0) < timeout do
+        local data = requestServers(cursor)
+        if not data or not data.data then break end
+        for _, srv in ipairs(data.data) do
+            local playing = tonumber(srv.playing) or 0
+            local maxPl  = tonumber(srv.maxPlayers) or 0
+            local id     = srv.id
+            -- фильтр: только публичные, не приватные, не переполненные
+            if id and srv.isPrivate ~= true and playing < maxPl then
+                if playing <= maxPlayers and playing < bestCount then
+                    bestCount = playing
+                    bestJob = id
+                elseif playing < bestCount and bestJob == nil then
+                    -- если не нашли маленький — запомним хотя бы самый свободный
+                    bestCount = playing
+                    bestJob = id
+                end
+            end
+        end
+        cursor = data.nextPageCursor
+        pages = pages + 1
+        if not cursor then break end
+        task.wait(0.2)
+    end
+
+    if bestJob then
+        print(("[Farm] [SmallServer] Найден сервер JobId=%s | игроков=%d"):format(bestJob, bestCount))
+    else
+        warn("[Farm] [SmallServer] Не удалось найти сервер через API")
+    end
+    return bestJob, bestCount
+end
+
+-- Телепорт на маленький сервер через TeleportToPlaceInstance
+local function teleportToSmallServer()
+    if not CONFIG.SMALL_SERVER.ENABLED then return false end
+    if state.smallServerSearching then return false end
+    state.smallServerSearching = true
+
+    local jobId, count = findSmallServer()
+    if not jobId then
+        state.smallServerSearching = false
+        return false
+    end
+
+    print(("[Farm] [SmallServer] Телепорт на сервер с %d игроками..."):format(count))
+    local ok = pcall(function()
+        Teleport:TeleportToPlaceInstance(ANIMAL_SIM_PLACE_ID, jobId, player)
+    end)
+    state.smallServerSearching = false
+    if not ok then
+        warn("[Farm] [SmallServer] TeleportToPlaceInstance не сработал")
+        return false
+    end
+    return true
+end
+
+-- === RESET → TELEPORT в Animal Simulator ===
 local function fullRestartCycle(reason)
     if state.rejoining then return false end
     state.rejoining = true
@@ -727,12 +834,20 @@ local function fullRestartCycle(reason)
     end
 
     log("[Restart] Телепорт в Animal Simulator")
-    local ok = pcall(function()
-        local opts = Instance.new("TeleportOptions")
-        Teleport:TeleportAsync(ANIMAL_SIM_PLACE_ID, { player }, opts)
-    end)
-    if not ok then
-        pcall(function() Teleport:Teleport(ANIMAL_SIM_PLACE_ID, player) end)
+    -- Сначала пробуем на маленький сервер (если включено)
+    local okSmall = false
+    if CONFIG.SMALL_SERVER.ENABLED then
+        okSmall = teleportToSmallServer()
+    end
+
+    if not okSmall then
+        local ok = pcall(function()
+            local opts = Instance.new("TeleportOptions")
+            Teleport:TeleportAsync(ANIMAL_SIM_PLACE_ID, { player }, opts)
+        end)
+        if not ok then
+            pcall(function() Teleport:Teleport(ANIMAL_SIM_PLACE_ID, player) end)
+        end
     end
 
     task.delay(CONFIG.LOAD.RESPAWN_TIMEOUT, function()
@@ -744,7 +859,7 @@ local function fullRestartCycle(reason)
     return true
 end
 
--- === ВЫХОД В ОСНОВНУЮ ИГРУ (>1 игрока) — КАСКАД ===
+-- === ВЫХОД В ОСНОВНУЮ ИГРУ (>1 игрока) ===
 local function leaveToMainGame(reason)
     if state.rejoining then return false end
     if (tick() - state.lastLeaveTime) < CONFIG.PLAYER_COUNT.LEAVE_COOLDOWN then
@@ -764,17 +879,32 @@ local function leaveToMainGame(reason)
     local placeId = ANIMAL_SIM_PLACE_ID
     local success = false
 
-    -- === Метод 1: TeleportAsync с TeleportOptions ===
-    success = tryTeleport(
-        "TeleportAsync",
-        function()
-            local opts = Instance.new("TeleportOptions")
-            Teleport:TeleportAsync(placeId, { player }, opts)
-        end,
-        CONFIG.TELEPORT.METHOD_TIMEOUT
-    )
+    -- 0) Сначала пытаемся попасть на маленький сервер
+    if CONFIG.SMALL_SERVER.ENABLED then
+        local okSmall = teleportToSmallServer()
+        if okSmall then
+            success = waitForPlaceChange(CONFIG.TELEPORT.METHOD_TIMEOUT)
+            if success then
+                print("[Farm] [Leave] Маленький сервер — успех")
+            else
+                print("[Farm] [Leave] Маленький сервер — не удалось, пробуем обычные методы")
+            end
+        end
+    end
 
-    -- === Метод 2: Классический Teleport ===
+    -- 1) TeleportAsync
+    if not success then
+        success = tryTeleport(
+            "TeleportAsync",
+            function()
+                local opts = Instance.new("TeleportOptions")
+                Teleport:TeleportAsync(placeId, { player }, opts)
+            end,
+            CONFIG.TELEPORT.METHOD_TIMEOUT
+        )
+    end
+
+    -- 2) Teleport
     if not success then
         success = tryTeleport(
             "Teleport",
@@ -785,7 +915,7 @@ local function leaveToMainGame(reason)
         )
     end
 
-    -- === Метод 3: TeleportToPlaceInstance через текущий JobId ===
+    -- 3) TeleportToPlaceInstance с текущим JobId
     if not success then
         success = tryTeleport(
             "TeleportToPlaceInstance",
@@ -796,7 +926,7 @@ local function leaveToMainGame(reason)
         )
     end
 
-    -- === Метод 4: Teleport без второго аргумента (иногда работает) ===
+    -- 4) Teleport без player
     if not success then
         success = tryTeleport(
             "Teleport (без player)",
@@ -807,7 +937,6 @@ local function leaveToMainGame(reason)
         )
     end
 
-    -- === Ничего не сработало ===
     if not success then
         warn("[Farm] Все методы телепорта не удались — возобновляю фарм")
         state.rejoining = false
@@ -821,7 +950,7 @@ local function leaveToMainGame(reason)
     return true
 end
 
--- === МОНИТОР WAVE (WaveBar исчез) ===
+-- === МОНИТОР WAVE ===
 local function getWaveLabel()
     local pg = player:FindFirstChild("PlayerGui")
     if not pg then return nil end
@@ -1068,6 +1197,34 @@ local function playerCountMonitor()
     end
 end
 
+-- === МОНИТОР МАЛЕНЬКОГО СЕРВЕРА (в Animal Simulator) ===
+-- Если в Animal Simulator больше MAX_PLAYERS_ON_SERVER — переходим на другой маленький сервер
+local function smallServerMonitor()
+    if not CONFIG.SMALL_SERVER.ENABLED then return end
+    if not IS_ANIMAL_SIM then return end
+
+    task.spawn(function()
+        task.wait(5) -- даём время загрузиться
+        while true do
+            task.wait(5)
+            if state.rejoining or state.smallServerSearching then
+                -- уже телепортимся, не дёргаем
+            else
+                local count = #Players:GetPlayers()
+                if count > CONFIG.SMALL_SERVER.MAX_PLAYERS_ON_SERVER then
+                    print(("[Farm] [SmallServer] На сервере %d игроков (лимит %d) — ищем маленький")
+                        :format(count, CONFIG.SMALL_SERVER.MAX_PLAYERS_ON_SERVER))
+                    if not teleportToSmallServer() then
+                        print("[Farm] [SmallServer] Не нашли — остаёмся, повтор через "
+                            .. CONFIG.SMALL_SERVER.REJOIN_DELAY .. "с")
+                        task.wait(CONFIG.SMALL_SERVER.REJOIN_DELAY)
+                    end
+                end
+            end
+        end
+    end)
+end
+
 -- === ANIMAL SIM: ХОДЬБА → ВЫБОР ДАНЖА → START ===
 local function runAnimalSimMode()
     log("Режим Animal Simulator")
@@ -1075,6 +1232,21 @@ local function runAnimalSimMode()
         waitForFullLoad(CONFIG.LOAD.ANIMAL_STARTUP_DELAY)
         task.wait(CONFIG.LOAD.ANIMAL_POST_WAIT)
         setupQueueOnTeleport()
+
+        -- Если на сервере слишком много игроков — пробуем найти маленький и заново запустить скрипт
+        if CONFIG.SMALL_SERVER.ENABLED then
+            local count = #Players:GetPlayers()
+            if count > CONFIG.SMALL_SERVER.MAX_PLAYERS_ON_SERVER then
+                print(("[Farm] [SmallServer] В Animal Sim %d игроков > %d — ищем маленький сервер")
+                    :format(count, CONFIG.SMALL_SERVER.MAX_PLAYERS_ON_SERVER))
+                local okSmall = teleportToSmallServer()
+                if okSmall then
+                    -- После телепорта скрипт загрузится заново через queue_on_teleport
+                    return
+                end
+                print("[Farm] [SmallServer] Не удалось — продолжаем на этом сервере")
+            end
+        end
 
         walkToPoint(CONFIG.LOAD.DUNGEON_POS, CONFIG.LOAD.WALK_TIMEOUT)
         task.wait(0.5)
@@ -1144,6 +1316,8 @@ getgenv().AutoFarm = {
     getSlotText = getSlotText,
     findBestHumanoid = findBestHumanoid,
     isValidTarget = isValidTarget,
+    findSmallServer = findSmallServer,
+    teleportToSmallServer = teleportToSmallServer,
     state = state,
     CONFIG = CONFIG,
     isAnimalSim = IS_ANIMAL_SIM,
@@ -1154,6 +1328,7 @@ startAntiAfk()
 
 if IS_ANIMAL_SIM then
     runAnimalSimMode()
+    smallServerMonitor()  -- следит за размером сервера в Animal Sim
 else
     runDungeonMode()
 end
