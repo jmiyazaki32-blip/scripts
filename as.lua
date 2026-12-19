@@ -40,7 +40,7 @@ local CONFIG = {
     },
 
     FIREBALL = {
-        NAME = "Plasma Orb",
+        NAME = "Fireball",
         EQUIP_RETRY = 0.2,
         EQUIP_CONFIRM_WAIT = 0.3,
     },
