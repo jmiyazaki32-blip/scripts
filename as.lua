@@ -45,9 +45,9 @@ local CONFIG = {
         NAME = "Fireball",
         EQUIP_RETRY = 0.2,
         EQUIP_CONFIRM_WAIT = 0.3,
-        AUTO_CLICK_COOLDOWN = 0.8,
+        AUTO_CLICK_COOLDOWN = 1,
         AUTO_POST_WAIT = 0.3,
-        LOOP_DELAY = 0.1,
+        LOOP_DELAY = 0.9,
     },
 
     WAVE = {
