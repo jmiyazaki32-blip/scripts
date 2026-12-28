@@ -23,8 +23,8 @@ local CONFIG = {
 
     HOVER = {
         HEIGHT_ABOVE = 6.2,
-        RESELECT_DELAY = 0.2,
-        CLICK_RATE = 1,
+        RESELECT_DELAY = 0.5,
+        CLICK_RATE = 2.5,
         CLICK_ENABLED = true,
     },
 
@@ -41,21 +41,21 @@ local CONFIG = {
 
     FIREBALL = {
         NAME = "Fireball",
-        EQUIP_RETRY = 0.2,
-        EQUIP_CONFIRM_WAIT = 0.3,
+        EQUIP_RETRY = 1,
+        EQUIP_CONFIRM_WAIT = 0.5,
     },
 
     WAVE = {
         ENABLED = true,
-        CHECK_DELAY = 0.5,
-        RECHECK_DELAY = 0.5,
+        CHECK_DELAY = 2,
+        RECHECK_DELAY = 1,
         LABEL_NIL_GRACE = 5.0,
     },
 
     FIRE_CRYSTAL = {
         ENABLED = true,
         STRING = "Find the fire crystal",
-        CHECK_DELAY = 0.5,
+        CHECK_DELAY = 1,
     },
 
     NPC = {
