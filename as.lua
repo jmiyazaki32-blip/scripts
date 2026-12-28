@@ -4,6 +4,8 @@
 --  • Guard-функции против фальш-старта и pre/during/post валидация
 --  • Проверка Ice в данже (iceDungeonMonitor) + state machine
 --  • Идемпотентный fullRestartCycle, защита от гонок и утечек
+--  • FIX: убран двойной pickupLock в brazierMonitor, отключён/ослаблен кеш Braziers,
+--         восстановлена работа Fireball / AutoAttack / clickLoop
 -- ============================================================
 
 -- === CONFIG ===
@@ -45,9 +47,9 @@ local CONFIG = {
         NAME = "Fireball",
         EQUIP_RETRY = 0.2,
         EQUIP_CONFIRM_WAIT = 0.3,
-        AUTO_CLICK_COOLDOWN = 1,
+        AUTO_CLICK_COOLDOWN = 0.8,
         AUTO_POST_WAIT = 0.3,
-        LOOP_DELAY = 0.9,
+        LOOP_DELAY = 0.1,
     },
 
     WAVE = {
@@ -95,7 +97,7 @@ local CONFIG = {
         SWITCHES_PATH = { "DungeonMap", "Ice", "Goals", "Switches" },
         BUILD_PATH = { "DungeonMap", "Ice", "Area2Build", "Build" },
         BUILD_INDEX = 125,
-        CACHE_TTL = 2.0,
+        CACHE_TTL = 0, -- FIX: не держим устаревший TextLabel в кеше
     },
 
     -- FIX: новая секция проверки Ice в данже
@@ -498,7 +500,7 @@ local function isGuiButtonReady(btn)
 end
 
 local function clickGuiButton(btn)
-    if not isGuiButtonReady(btn) then return false end
+    if not btn or not btn:IsDescendantOf(player) then return false end
     local fired = false
     if btn:IsA("GuiButton") and type(firesignal) == "function" then
         local ok1 = pcall(function() firesignal(btn.MouseButton1Click) end)
@@ -570,7 +572,6 @@ end
 -- === WAIT FOR LOAD ===
 local function waitForFullLoad(startupDelay)
     startupDelay = startupDelay or 2.0
-    local t0 = os.clock()
     if not game:IsLoaded() then
         local loaded = false
         local conn
@@ -607,7 +608,6 @@ local function waitForFullLoad(startupDelay)
 
     log(("Load пауза %.1fс..."):format(startupDelay))
     task.wait(startupDelay)
-    -- VALIDATE: финальная проверка после паузы
     local char, hrp, hum = getCharacterParts()
     if not char or not hrp or not hum or not isPlayerGuiReady() then
         logMsg("WARN", "Load пост-проверка не пройдена")
@@ -778,7 +778,7 @@ local function makeAutoAttackStateVisible()
     return true
 end
 
--- === ПРОВЕРКА ICE В ДАНЖЕ (НОВОЕ) ===
+-- === ПРОВЕРКА ICE В ДАНЖЕ ===
 local function resolvePath(pathList)
     local curr = game
     for i, seg in ipairs(pathList) do
@@ -798,7 +798,6 @@ local function matchIceInObject(obj)
     if not obj then return nil end
     local needle = CONFIG.ICE_CHECK.STRING_LOWER
 
-    -- 1. Атрибуты
     local okAttr, attrs = pcall(function() return obj:GetAttributes() end)
     if okAttr and type(attrs) == "table" then
         for k, v in pairs(attrs) do
@@ -808,7 +807,6 @@ local function matchIceInObject(obj)
         end
     end
 
-    -- 2. Text / Value
     if obj:IsA("TextLabel") or obj:IsA("TextButton") then
         local txt = obj.Text
         if type(txt) == "string" and string.find(string.lower(txt), needle, 1, true) then
@@ -824,7 +822,6 @@ local function matchIceInObject(obj)
         end
     end
 
-    -- 3. Имя папки внутри DungeonMap
     if obj.Parent and obj.Parent.Name == CONFIG.BRAZIERS.MAP_ROOT then
         if string.find(string.lower(obj.Name), needle, 1, true) then
             return ("Folder=%s"):format(obj.Name)
@@ -838,7 +835,6 @@ local function findIceIndicator(forceRefresh)
     if not CONFIG.ICE_CHECK.ENABLED then return true, "disabled" end
     local now = os.clock()
 
-    -- OPT: быстрый путь по кешированному объекту
     if not forceRefresh and state.iceCachedPath and (now - state.iceCachedAt) < CONFIG.ICE_CHECK.CACHE_TTL then
         local obj = state.iceCachedPath
         if obj and obj.Parent then
@@ -847,7 +843,6 @@ local function findIceIndicator(forceRefresh)
         end
     end
 
-    -- 1. Известные пути из CONFIG.ICE_CHECK.SEARCH_PATHS
     for _, pathList in ipairs(CONFIG.ICE_CHECK.SEARCH_PATHS) do
         local root = resolvePath(pathList)
         if root then
@@ -866,7 +861,6 @@ local function findIceIndicator(forceRefresh)
         end
     end
 
-    -- 2. Fallback по workspace.DungeonMap
     local map = workspace:FindFirstChild(CONFIG.BRAZIERS.MAP_ROOT)
     if map then
         for _, child in ipairs(map:GetChildren()) do
@@ -878,7 +872,6 @@ local function findIceIndicator(forceRefresh)
         end
     end
 
-    -- 3. Fallback по PlayerGui (только TextLabel/StringValue)
     local pg = player:FindFirstChild("PlayerGui")
     if pg then
         for _, d in ipairs(pg:GetDescendants()) do
@@ -898,10 +891,10 @@ end
 -- === ЦИКЛЫ ФАРМА ===
 local function watchLoop()
     while state.enabled do
-        if state.mode == MODE.FARMING and not state.paused then
+        if not state.paused and not state.rejoining then
             if not isValidTarget(state.humanoid) then
                 setTarget(nil)
-                while state.enabled and state.mode == MODE.FARMING and not state.paused and not isValidTarget(state.humanoid) do
+                while state.enabled and not state.paused and not state.rejoining and not isValidTarget(state.humanoid) do
                     local h = findBestHumanoid()
                     if isValidTarget(h) then
                         setTarget(h)
@@ -916,11 +909,19 @@ local function watchLoop()
 end
 
 local function clickLoop()
+    -- FIX: не блокируем клики/фаерболлы жёстким state.mode == MODE.FARMING
     while state.enabled do
-        if CONFIG.HOVER.CLICK_ENABLED and state.mode == MODE.FARMING and state.target
+        if CONFIG.HOVER.CLICK_ENABLED and state.target
            and not state.atPickup and not state.rejoining and not state.paused then
             local _, root = getCharacterParts()
-            if root then clickCenter() end
+            if root then
+                clickCenter()
+                local char = player.Character
+                local tool = char and char:FindFirstChildOfClass("Tool")
+                if tool and string.find(tool.Name, CONFIG.FIREBALL.NAME, 1, true) then
+                    pcall(function() tool:Activate() end)
+                end
+            end
         end
         task.wait(CONFIG.HOVER.CLICK_RATE)
     end
@@ -960,7 +961,7 @@ end
 local function pickupLoop()
     local P = CONFIG.PICKUPS
     while state.enabled do
-        if state.mode == MODE.FARMING and not state.atPickup and not state.pickupLock
+        if not state.atPickup and not state.pickupLock
            and not state.rejoining and not state.paused then
             local _, root, ph = getCharacterParts()
             if ph and root then
@@ -988,10 +989,11 @@ local function pickupLoop()
 end
 
 local function autoLoop()
+    -- FIX: не блокируем экипировку Fireball и клик AutoAttack по state.mode
     local F = CONFIG.FIREBALL
     local nextCheck, lastClickAt = 0, 0
     while state.enabled do
-        if state.mode == MODE.FARMING and not state.rejoining and not state.paused and os.clock() >= nextCheck then
+        if not state.rejoining and not state.paused and os.clock() >= nextCheck then
             nextCheck = os.clock() + F.EQUIP_RETRY
             local _, _, hum = getCharacterParts()
             if hum then
@@ -1006,7 +1008,9 @@ local function autoLoop()
                     local btn = getAutoAttackButton()
                     if btn then
                         log("[Auto] AutoAttackState OFF — клик Topbar")
-                        if clickGuiButton(btn) then
+                        local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+                        local clicked = clickAt(pos.X, pos.Y) or clickGuiButton(btn)
+                        if clicked then
                             lastClickAt = os.clock()
                             task.wait(F.AUTO_POST_WAIT)
                             makeAutoAttackStateVisible()
@@ -1024,12 +1028,11 @@ local lastHoverPos, lastLookPos, cachedTargetRoot
 local lastRenderTick = 0
 
 local function onHeartbeat()
-    -- OPT: Heartbeat с throttle вместо тяжёлого RenderStepped
     local now = os.clock()
     if (now - lastRenderTick) < CONFIG.HOVER.RENDER_THROTTLE then return end
     lastRenderTick = now
 
-    if not state.enabled or state.mode ~= MODE.FARMING or state.atPickup or state.rejoining or state.paused then
+    if not state.enabled or state.atPickup or state.rejoining or state.paused then
         return
     end
     local _, root = getCharacterParts()
@@ -1329,7 +1332,6 @@ end
 
 -- === RESET → TELEPORT в Animal Simulator ===
 local function fullRestartCycle(reason)
-    -- FIX: атомарный mutex через state.rejoining
     if state.rejoining then return false end
     state.rejoining = true
     state.restartToken += 1
@@ -1408,7 +1410,7 @@ local function waveMonitor()
     local labelNil, lastAttempt = 0, 0
     while true do
         local sleepFor = CONFIG.WAVE.CHECK_DELAY
-        if CONFIG.WAVE.ENABLED and state.mode == MODE.FARMING and not state.paused then
+        if CONFIG.WAVE.ENABLED and not state.paused and not state.rejoining then
             local label = getWaveLabel()
             if not label then
                 if labelNil == 0 then labelNil = os.clock() end
@@ -1423,7 +1425,7 @@ local function waveMonitor()
                 labelNil = 0
             end
         else
-            labelNil = 0 -- FIX: сбрасываем при паузе/не-фарме
+            labelNil = 0
         end
         task.wait(sleepFor)
     end
@@ -1459,7 +1461,7 @@ end
 local function fireCrystalMonitor()
     local lastAttempt = 0
     while true do
-        if CONFIG.FIRE_CRYSTAL.ENABLED and state.mode == MODE.FARMING and not state.rejoining and not state.paused
+        if CONFIG.FIRE_CRYSTAL.ENABLED and not state.rejoining and not state.paused
            and (os.clock() - lastAttempt) > CONFIG.TELEPORT.RETRY_COOLDOWN then
             local found, txt = findFireCrystalText()
             if found then
@@ -1478,7 +1480,7 @@ local function npcMonitor()
     local npcGone, lastAttempt = 0, 0
     local everSaw = false
     while true do
-        if CONFIG.NPC.ENABLED and state.mode == MODE.FARMING and not state.paused then
+        if CONFIG.NPC.ENABLED and not state.paused and not state.rejoining then
             if getNPC() then
                 if not everSaw then log("[NPC] появился"); everSaw = true
                 elseif npcGone ~= 0 then log(("[NPC] вернулся через %.2fс"):format(os.clock() - npcGone)) end
@@ -1519,16 +1521,16 @@ local function findBrazierText()
     local pg = player:FindFirstChild("PlayerGui")
     if not pg then return nil end
     local now = os.clock()
-    if brazierCache and brazierCache.Parent and (now - brazierCacheAt) < BR.CACHE_TTL then
+    if BR.CACHE_TTL > 0 and brazierCache and brazierCache.Parent and (now - brazierCacheAt) < BR.CACHE_TTL then
         local ok, txt = pcall(function() return brazierCache.Text end)
         if ok and type(txt) == "string" and textMatchesBraziers(txt) then
             return brazierCache, txt
         end
     end
     for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("TextLabel") or d:IsA("TextButton") then
-            local txt = d.Text
-            if type(txt) == "string" and textMatchesBraziers(txt) then
+        if d:IsA("GuiObject") then
+            local ok, txt = pcall(function() return d.Text end)
+            if ok and type(txt) == "string" and textMatchesBraziers(txt) then
                 brazierCache, brazierCacheAt = d, now
                 return d, txt
             end
@@ -1608,18 +1610,17 @@ local function handleBraziers()
 end
 
 local function brazierMonitor()
+    -- FIX: убран двойной pickupLock перед task.spawn и жёсткий фильтр по state.mode
     local lastAttempt = 0
     while true do
-        if CONFIG.BRAZIERS.ENABLED and state.mode == MODE.FARMING and not state.rejoining
+        if CONFIG.BRAZIERS.ENABLED and not state.rejoining
            and not state.atPickup and not state.pickupLock and not state.paused
            and (os.clock() - lastAttempt) > BR.COOLDOWN then
             local found, txt = findBrazierText()
             if found then
-                log(("Braziers %q"):format(txt or ""))
+                logMsg("INFO", ("Braziers %q"):format(txt or ""))
                 lastAttempt = os.clock()
-                state.pickupLock = true
                 task.spawn(function()
-                    state.pickupLock = false
                     trySetPickup(handleBraziers)
                 end)
             end
@@ -1628,7 +1629,7 @@ local function brazierMonitor()
     end
 end
 
--- === МОНИТОР ICE В ДАНЖЕ (НОВОЕ) ===
+-- === МОНИТОР ICE В ДАНЖЕ ===
 local function iceDungeonMonitor()
     local IC = CONFIG.ICE_CHECK
     if not IC.ENABLED then return end
@@ -1701,7 +1702,6 @@ local function playerCountMonitor()
     local wasOverLimit = false
 
     while true do
-        -- FIX: приоритет у iceDungeonMonitor и rejoining
         if state.rejoining or state.iceWaitActive or state.mode == MODE.PAUSED_NO_ICE then
             wasOverLimit = false
             waitingSince = 0
@@ -1848,7 +1848,6 @@ local function runDungeonMode()
         end
         if state.rejoining then return end
 
-        -- GUARD: проверка Ice сразу после загрузки до старта фарма
         local okIce, iceReason = findIceIndicator(true)
         if not okIce then
             logMsg("WARN", "[Ice] не найден после загрузки данжа — запускаем iceDungeonMonitor без фарма")
