@@ -2,10 +2,14 @@
 --  Animal Simulator + Данж — автофарм (production-ready)
 --  • CONFIG вверху, DEBUG-логирование
 --  • Мгновенное переключение цели при Humanoid.Health == 0
---  • Если в данже >1 игрока: пауза + ждём + ресет
---  • Вход на маленький сервер (список + watchdog 3с)
---  • Производительность: слабая графика + белый экран + FPS cap 30
---  • Ник не хардкодится, TeleportInitFailed, без VIP, без Anti-AFK
+--  • Если в данже >1 игрока:
+--      - ПАУЗА фарма (NPC, пикапы, клики, ховер)
+--      - ЖДЁТ, пока игроки выйдут (<=MAX_PLAYERS)
+--      - РЕСЕТ + возврат в Animal Simulator + автозапуск
+--  • Вход на маленький сервер:
+--      - Список кандидатов (отсортирован по числу игроков)
+--      - Если через 3с PlaceId не сменился → следующий сервер
+--  • Ник не хардкодится, TeleportInitFailed, без VIP
 -- ============================================================
 
 -- === CONFIG ===
@@ -84,6 +88,11 @@ local CONFIG = {
         PAUSE_TIMEOUT = 300.0,
     },
 
+    ANTI_AFK = {
+        ENABLED = true,
+        INTERVAL = 60.0,
+    },
+
     DUNGEON_SELECT = {
         SLOT_INDEX = 7,
         BAD_STRING = "Toy",
@@ -114,22 +123,9 @@ local CONFIG = {
         API_TIMEOUT = 5.0,
         RETRY_ON_LARGE = true,
         REJOIN_DELAY = 2.0,
-        TP_WATCHDOG = 3.0,
-        TP_MAX_ATTEMPTS = 5,
-    },
-
-    PERFORMANCE = {
-        ENABLED            = true,
-        WHITE_SCREEN       = true,
-        WHITE_SCREEN_MODE  = "under",
-        LOW_GRAPHICS       = true,
-        QUALITY_LEVEL      = 1,
-        DISABLE_SHADOWS    = true,
-        DISABLE_EFFECTS    = true,
-        DISABLE_LIGHTING   = true,
-        DISABLE_PARTICLES  = true,
-        DISABLE_HIGHLIGHTS = true,
-        FPS_CAP            = 30,
+        -- НОВОЕ:
+        TP_WATCHDOG = 3.0,        -- сколько ждать смены PlaceId перед попыткой следующего сервера
+        TP_MAX_ATTEMPTS = 5,      -- максимум попыток подряд
     },
 }
 
@@ -152,8 +148,6 @@ local VirtualUser = game:GetService("VirtualUser")
 local VIM         = game:GetService("VirtualInputManager")
 local Teleport    = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
-local CoreGui     = game:GetService("CoreGui")
-local Lighting    = game:GetService("Lighting")
 
 -- === LOCALPLAYER ===
 local player = Players.LocalPlayer
@@ -187,184 +181,12 @@ state.lastPotionTime = state.lastPotionTime or 0
 state.lastWeaponTime = state.lastWeaponTime or 0
 state.rejoining      = state.rejoining      or false
 state.smallServerSearching = state.smallServerSearching or false
+-- НОВОЕ: кэш списка маленьких серверов и попыток
 state.smallServerCandidates = state.smallServerCandidates or nil
 state.smallServerAttempted  = state.smallServerAttempted  or nil
-state.whiteScreenGui = state.whiteScreenGui or nil
-state.fpsApplied     = state.fpsApplied     or false
 getgenv().AutoFarmState = state
 
 local function getNPC() return workspace:FindFirstChild("NPC") end
-
--- ============================================================
---  ПРОИЗВОДИТЕЛЬНОСТЬ
--- ============================================================
-local function applyLowGraphics()
-    local P = CONFIG.PERFORMANCE
-    if not P.ENABLED or not P.LOW_GRAPHICS then return end
-
-    pcall(function()
-        local US = UserSettings()
-        if US then
-            if US.SavedQualityLevel then US.SavedQualityLevel = P.QUALITY_LEVEL end
-            if US.ReducedMotionEnabled then US.ReducedMotionEnabled = true end
-            if US.MasterVolume then US.MasterVolume = 0 end
-        end
-    end)
-
-    if type(settings) == "function" then
-        if P.DISABLE_SHADOWS then
-            pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
-            pcall(function() settings().Rendering.Shadowmap.Enabled = false end)
-        end
-        if P.DISABLE_EFFECTS then
-            pcall(function() settings().Rendering.Sun.Shadows = false end)
-            pcall(function() settings().Rendering.Atmosphere.Enabled = false end)
-            pcall(function() settings().Rendering.Sky.Enabled = false end)
-            pcall(function() settings().Rendering.Bloom.Enabled = false end)
-        end
-        pcall(function() settings().Rendering.MouseIconEnabled = false end)
-    end
-
-    pcall(function()
-        local cam = workspace.CurrentCamera
-        if cam then cam.FieldOfView = 20 end
-    end)
-end
-
-local function disableLightingEffects()
-    local P = CONFIG.PERFORMANCE
-    if not P.ENABLED or not P.DISABLE_LIGHTING then return end
-
-    local function kill(x)
-        if x and x:IsA("PostEffect") then
-            pcall(function() x.Enabled = false end)
-        elseif x and (x:IsA("Atmosphere") or x:IsA("Sky") or x:IsA("Clouds")) then
-            pcall(function() x.Enabled = false end)
-        end
-    end
-
-    for _, ch in ipairs(Lighting:GetChildren()) do kill(ch) end
-    for _, ch in ipairs(Lighting:GetDescendants()) do
-        if ch ~= Lighting then kill(ch) end
-    end
-end
-
-local function disableParticles()
-    local P = CONFIG.PERFORMANCE
-    if not P.ENABLED or not P.DISABLE_PARTICLES then return end
-
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") then
-            pcall(function() d.Enabled = false end)
-        end
-    end
-end
-
-local function disableHighlights()
-    local P = CONFIG.PERFORMANCE
-    if not P.ENABLED or not P.DISABLE_HIGHLIGHTS then return end
-
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("Highlight") then
-            pcall(function() d.Enabled = false end)
-        end
-    end
-end
-
-local function createWhiteScreen()
-    local P = CONFIG.PERFORMANCE
-    if not P.ENABLED or not P.WHITE_SCREEN then return end
-
-    if state.whiteScreenGui then
-        pcall(function() state.whiteScreenGui:Destroy() end)
-        state.whiteScreenGui = nil
-    end
-    local old = CoreGui:FindFirstChild("FarmWhiteScreen")
-    if old then pcall(function() old:Destroy() end) end
-    local pgOld = player:FindFirstChild("PlayerGui")
-    if pgOld then
-        local old2 = pgOld:FindFirstChild("FarmWhiteScreen")
-        if old2 then pcall(function() old2:Destroy() end) end
-    end
-
-    local gui = Instance.new("ScreenGui")
-    gui.Name = "FarmWhiteScreen"
-    gui.ResetOnSpawn = false
-    gui.IgnoreGuiInset = true
-    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-
-    local frame = Instance.new("Frame")
-    frame.Size = UDim2.new(1, 0, 1, 0)
-    frame.Position = UDim2.new(0, 0, 0, 0)
-    frame.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-    frame.BorderSizePixel = 0
-    frame.Active = false
-    frame.Parent = gui
-
-    if P.WHITE_SCREEN_MODE == "over" then
-        gui.DisplayOrder = 999999
-        local ok = pcall(function() gui.Parent = CoreGui end)
-        if not ok then pcall(function() gui.Parent = player:FindFirstChild("PlayerGui") end) end
-    else
-        gui.DisplayOrder = -1
-        local pg = player:FindFirstChild("PlayerGui")
-        if pg then
-            pcall(function() gui.Parent = pg end)
-        else
-            local ok = pcall(function() gui.Parent = CoreGui end)
-            if ok then gui.DisplayOrder = 999999 end
-        end
-    end
-
-    state.whiteScreenGui = gui
-    log("Белый экран создан (" .. P.WHITE_SCREEN_MODE .. ")")
-end
-
-local function applyFpsCap()
-    local P = CONFIG.PERFORMANCE
-    if not P.ENABLED or not P.FPS_CAP or P.FPS_CAP <= 0 then return end
-    if state.fpsApplied then return end
-    state.fpsApplied = true
-
-    if type(setfpscap) == "function" then
-        pcall(function()
-            setfpscap(P.FPS_CAP)
-            log("setfpscap применён: " .. P.FPS_CAP)
-        end)
-        return
-    end
-
-    if syn and type(syn.setfpscap) == "function" then
-        pcall(function()
-            syn.setfpscap(P.FPS_CAP)
-            log("syn.setfpscap применён: " .. P.FPS_CAP)
-        end)
-        return
-    end
-    if fluxus and type(fluxus.setfpscap) == "function" then
-        pcall(function()
-            fluxus.setfpscap(P.FPS_CAP)
-            log("fluxus.setfpscap применён: " .. P.FPS_CAP)
-        end)
-        return
-    end
-
-    if type(settings) == "function" then
-        pcall(function()
-            settings().FrameRate = P.FPS_CAP
-            log("settings().FrameRate = " .. P.FPS_CAP)
-        end)
-    end
-end
-
-local function applyPerformance()
-    applyLowGraphics()
-    disableLightingEffects()
-    disableParticles()
-    disableHighlights()
-    createWhiteScreen()
-    applyFpsCap()
-end
 
 -- === TELEPORT INIT FAILED ===
 safeCall(function()
@@ -415,6 +237,28 @@ local function clickCenter()
     if not cam then return end
     local vp = cam.ViewportSize
     clickAt(vp.X / 2, vp.Y / 2)
+end
+
+-- === ANTI-AFK ===
+local function startAntiAfk()
+    if not CONFIG.ANTI_AFK.ENABLED then return end
+    task.spawn(function()
+        while true do
+            task.wait(CONFIG.ANTI_AFK.INTERVAL)
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:KeyDown(Enum.KeyCode.Space)
+                task.wait(0.1)
+                VirtualUser:KeyUp(Enum.KeyCode.Space)
+            end)
+            pcall(function()
+                if type(mousemove) == "function" then
+                    mousemove(math.random(100, 800), math.random(100, 600))
+                end
+            end)
+            log("AntiAFK tick")
+        end
+    end)
 end
 
 -- === QUEUE ON TELEPORT ===
@@ -881,7 +725,7 @@ local function waitForPlaceChange(timeout)
     return game.PlaceId == ANIMAL_SIM_PLACE_ID
 end
 
--- === ПОИСК МАЛЕНЬКИХ СЕРВЕРОВ ===
+-- === ПОИСК МАЛЕНЬКИХ СЕРВЕРОВ (СПИСОК КАНДИДАТОВ) ===
 local function findSmallServers()
     local placeId = ANIMAL_SIM_PLACE_ID
     local maxPlayers = CONFIG.SMALL_SERVER.MAX_PLAYERS_ON_SERVER
@@ -927,6 +771,7 @@ local function findSmallServers()
         task.wait(0.2)
     end
 
+    -- Сортируем: маленькие (<= maxPlayers) вперёд; внутри — по числу игроков ↑
     table.sort(candidates, function(a, b)
         local aSmall = a.playing <= maxPlayers
         local bSmall = b.playing <= maxPlayers
@@ -943,11 +788,14 @@ local function findSmallServers()
     return candidates
 end
 
+-- Запуск одного телепорта на следующий непробованный сервер.
+-- Возвращает: true если TeleportToPlaceInstance не упал (сам факт запуска)
 local function teleportToSmallServer()
     if not CONFIG.SMALL_SERVER.ENABLED then return false end
     if state.smallServerSearching then return false end
     state.smallServerSearching = true
 
+    -- Сбрасываем список, если попытки исчерпаны
     if not state.smallServerCandidates
        or not state.smallServerAttempted
        or #state.smallServerAttempted >= #state.smallServerCandidates then
@@ -961,6 +809,7 @@ local function teleportToSmallServer()
         return false
     end
 
+    -- Берём следующий непробованный
     local nextJob, nextPlaying
     for _, c in ipairs(candidates) do
         if not state.smallServerAttempted[c.jobId] then
@@ -970,6 +819,7 @@ local function teleportToSmallServer()
         end
     end
 
+    -- Если все попробовали — перезапрашиваем список
     if not nextJob then
         state.smallServerCandidates = findSmallServers()
         state.smallServerAttempted = {}
@@ -1000,6 +850,8 @@ local function teleportToSmallServer()
     return true
 end
 
+-- Обёртка с watchdog: пробует серверы из списка, пока PlaceId не сменится
+-- или пока не исчерпаются попытки
 local function teleportToSmallServerWithRetry(timeout)
     timeout = timeout or CONFIG.SMALL_SERVER.TP_WATCHDOG
     local maxAttempts = CONFIG.SMALL_SERVER.TP_MAX_ATTEMPTS
@@ -1011,6 +863,7 @@ local function teleportToSmallServerWithRetry(timeout)
                 :format(attempt, maxAttempts))
             task.wait(0.5)
         else
+            -- Ждём смены PlaceId
             local t0 = tick()
             local changed = false
             while tick() - t0 < timeout do
@@ -1021,13 +874,15 @@ local function teleportToSmallServerWithRetry(timeout)
                     break
                 end
                 if not state.rejoining then
+                    -- rejoining сброшен снаружи — нет смысла продолжать ждать
                     break
                 end
             end
             if changed then
                 return true
             end
-            print(("[Farm] [SmallServer] Таймаут %.1fс — пробую следующий сервер"):format(timeout))
+            print(("[Farm] [SmallServer] Таймаут %.1fс — PlaceId не сменился, пробую следующий сервер")
+                :format(timeout))
             state.rejoining = false
         end
     end
@@ -1043,6 +898,7 @@ local function fullRestartCycle(reason)
     pcall(stop)
     setupQueueOnTeleport()
 
+    -- Убиваем персонажа
     local char = player.Character
     local hum  = char and char:FindFirstChildOfClass("Humanoid")
     if hum then
@@ -1446,14 +1302,13 @@ getgenv().AutoFarm = {
     findSmallServers = findSmallServers,
     teleportToSmallServer = teleportToSmallServer,
     teleportToSmallServerWithRetry = teleportToSmallServerWithRetry,
-    applyPerformance = applyPerformance,
     state = state,
     CONFIG = CONFIG,
     isAnimalSim = IS_ANIMAL_SIM,
 }
 
 -- === BOOT ===
-applyPerformance()
+startAntiAfk()
 
 if IS_ANIMAL_SIM then
     runAnimalSimMode()
