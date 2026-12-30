@@ -3,13 +3,13 @@
 --  • CONFIG вверху, DEBUG-логирование
 --  • Мгновенное переключение цели при Humanoid.Health == 0
 --  • Если в данже >1 игрока:
---      - ОСТАНАВЛИВАЕТ фарм (NPC, пикапы, клики, ховер)
+--      - ПАУЗА фарма (NPC, пикапы, клики, ховер)
 --      - ЖДЁТ, пока игроки выйдут (<=MAX_PLAYERS)
---      - РЕСЕТ + возврат в Animal Simulator + автозапуск (соло-данж)
---  • Вход на маленький сервер в Animal Simulator
---  • Ник не хардкодится
---  • TeleportInitFailed
---  • Без VIP-серверов
+--      - РЕСЕТ + возврат в Animal Simulator + автозапуск
+--  • Вход на маленький сервер:
+--      - Список кандидатов (отсортирован по числу игроков)
+--      - Если через 3с PlaceId не сменился → следующий сервер
+--  • Ник не хардкодится, TeleportInitFailed, без VIP
 -- ============================================================
 
 -- === CONFIG ===
@@ -84,8 +84,8 @@ local CONFIG = {
         ENABLED = true,
         CHECK_DELAY = 1.0,
         MAX_PLAYERS = 1,
-        PAUSE_POLL_DELAY = 1.0,   -- частота опроса игроков, пока на паузе
-        PAUSE_TIMEOUT = 300.0,    -- максимум ждём выхода (5 мин). Если не вышли — просто снимаем паузу
+        PAUSE_POLL_DELAY = 1.0,
+        PAUSE_TIMEOUT = 300.0,
     },
 
     ANTI_AFK = {
@@ -117,13 +117,15 @@ local CONFIG = {
         METHOD_TIMEOUT = 5.0,
     },
 
-    -- === МАЛЕНЬКИЙ СЕРВЕР (в Animal Simulator) ===
     SMALL_SERVER = {
         ENABLED = true,
         MAX_PLAYERS_ON_SERVER = 3,
         API_TIMEOUT = 5.0,
         RETRY_ON_LARGE = true,
         REJOIN_DELAY = 2.0,
+        -- НОВОЕ:
+        TP_WATCHDOG = 3.0,        -- сколько ждать смены PlaceId перед попыткой следующего сервера
+        TP_MAX_ATTEMPTS = 5,      -- максимум попыток подряд
     },
 }
 
@@ -165,7 +167,7 @@ log(("PlaceId=%d | режим: %s"):format(game.PlaceId, IS_ANIMAL_SIM and "ANIM
 -- === STATE ===
 local state = getgenv().AutoFarmState or {}
 state.enabled        = state.enabled        or false
-state.paused         = state.paused         or false   -- пауза (фарм выключен, ждём выхода игроков)
+state.paused         = state.paused         or false
 state.target         = state.target         or nil
 state.humanoid       = state.humanoid       or nil
 state.conns          = state.conns          or {}
@@ -179,6 +181,9 @@ state.lastPotionTime = state.lastPotionTime or 0
 state.lastWeaponTime = state.lastWeaponTime or 0
 state.rejoining      = state.rejoining      or false
 state.smallServerSearching = state.smallServerSearching or false
+-- НОВОЕ: кэш списка маленьких серверов и попыток
+state.smallServerCandidates = state.smallServerCandidates or nil
+state.smallServerAttempted  = state.smallServerAttempted  or nil
 getgenv().AutoFarmState = state
 
 local function getNPC() return workspace:FindFirstChild("NPC") end
@@ -455,7 +460,7 @@ local function makeAutoAttackStateVisible()
     return true
 end
 
--- === ЦИКЛЫ ФАРМА (проверяют state.paused) ===
+-- === ЦИКЛЫ ФАРМА ===
 local function watchLoop()
     while state.enabled do
         if not state.paused then
@@ -720,8 +725,8 @@ local function waitForPlaceChange(timeout)
     return game.PlaceId == ANIMAL_SIM_PLACE_ID
 end
 
--- === ПОИСК МАЛЕНЬКОГО СЕРВЕРА ===
-local function findSmallServer()
+-- === ПОИСК МАЛЕНЬКИХ СЕРВЕРОВ (СПИСОК КАНДИДАТОВ) ===
+local function findSmallServers()
     local placeId = ANIMAL_SIM_PLACE_ID
     local maxPlayers = CONFIG.SMALL_SERVER.MAX_PLAYERS_ON_SERVER
     local timeout = CONFIG.SMALL_SERVER.API_TIMEOUT
@@ -740,8 +745,7 @@ local function findSmallServer()
         return decoded
     end
 
-    local bestJob = nil
-    local bestCount = math.huge
+    local candidates = {}
     local cursor = nil
     local pages = 0
     local t0 = tick()
@@ -754,13 +758,11 @@ local function findSmallServer()
             local maxPl  = tonumber(srv.maxPlayers) or 0
             local id     = srv.id
             if id and srv.isPrivate ~= true and playing < maxPl then
-                if playing <= maxPlayers and playing < bestCount then
-                    bestCount = playing
-                    bestJob = id
-                elseif playing < bestCount and bestJob == nil then
-                    bestCount = playing
-                    bestJob = id
-                end
+                table.insert(candidates, {
+                    jobId = id,
+                    playing = playing,
+                    maxPlayers = maxPl,
+                })
             end
         end
         cursor = data.nextPageCursor
@@ -769,35 +771,123 @@ local function findSmallServer()
         task.wait(0.2)
     end
 
-    if bestJob then
-        print(("[Farm] [SmallServer] JobId=%s | игроков=%d"):format(bestJob, bestCount))
+    -- Сортируем: маленькие (<= maxPlayers) вперёд; внутри — по числу игроков ↑
+    table.sort(candidates, function(a, b)
+        local aSmall = a.playing <= maxPlayers
+        local bSmall = b.playing <= maxPlayers
+        if aSmall ~= bSmall then return aSmall end
+        return a.playing < b.playing
+    end)
+
+    if #candidates > 0 then
+        print(("[Farm] [SmallServer] Кандидатов: %d | лучший: %d игр. (%s)")
+            :format(#candidates, candidates[1].playing, candidates[1].jobId))
     else
-        warn("[Farm] [SmallServer] Не удалось найти сервер через API")
+        warn("[Farm] [SmallServer] API не вернул серверов")
     end
-    return bestJob, bestCount
+    return candidates
 end
 
+-- Запуск одного телепорта на следующий непробованный сервер.
+-- Возвращает: true если TeleportToPlaceInstance не упал (сам факт запуска)
 local function teleportToSmallServer()
     if not CONFIG.SMALL_SERVER.ENABLED then return false end
     if state.smallServerSearching then return false end
     state.smallServerSearching = true
 
-    local jobId, count = findSmallServer()
-    if not jobId then
+    -- Сбрасываем список, если попытки исчерпаны
+    if not state.smallServerCandidates
+       or not state.smallServerAttempted
+       or #state.smallServerAttempted >= #state.smallServerCandidates then
+        state.smallServerCandidates = findSmallServers()
+        state.smallServerAttempted = {}
+    end
+
+    local candidates = state.smallServerCandidates
+    if not candidates or #candidates == 0 then
         state.smallServerSearching = false
         return false
     end
 
-    print(("[Farm] [SmallServer] Телепорт на сервер с %d игроками..."):format(count))
+    -- Берём следующий непробованный
+    local nextJob, nextPlaying
+    for _, c in ipairs(candidates) do
+        if not state.smallServerAttempted[c.jobId] then
+            nextJob = c.jobId
+            nextPlaying = c.playing
+            break
+        end
+    end
+
+    -- Если все попробовали — перезапрашиваем список
+    if not nextJob then
+        state.smallServerCandidates = findSmallServers()
+        state.smallServerAttempted = {}
+        candidates = state.smallServerCandidates
+        if candidates and #candidates > 0 then
+            nextJob = candidates[1].jobId
+            nextPlaying = candidates[1].playing
+        end
+    end
+
+    if not nextJob then
+        state.smallServerSearching = false
+        return false
+    end
+
+    state.smallServerAttempted[nextJob] = true
+    print(("[Farm] [SmallServer] Пробую JobId=%s | игроков=%d")
+        :format(nextJob, nextPlaying or -1))
+
     local ok = pcall(function()
-        Teleport:TeleportToPlaceInstance(ANIMAL_SIM_PLACE_ID, jobId, player)
+        Teleport:TeleportToPlaceInstance(ANIMAL_SIM_PLACE_ID, nextJob, player)
     end)
     state.smallServerSearching = false
     if not ok then
-        warn("[Farm] [SmallServer] TeleportToPlaceInstance не сработал")
+        warn("[Farm] [SmallServer] TeleportToPlaceInstance упал")
         return false
     end
     return true
+end
+
+-- Обёртка с watchdog: пробует серверы из списка, пока PlaceId не сменится
+-- или пока не исчерпаются попытки
+local function teleportToSmallServerWithRetry(timeout)
+    timeout = timeout or CONFIG.SMALL_SERVER.TP_WATCHDOG
+    local maxAttempts = CONFIG.SMALL_SERVER.TP_MAX_ATTEMPTS
+
+    for attempt = 1, maxAttempts do
+        local ok = teleportToSmallServer()
+        if not ok then
+            warn(("[Farm] [SmallServer] Не удалось запустить телепорт (попытка %d/%d)")
+                :format(attempt, maxAttempts))
+            task.wait(0.5)
+        else
+            -- Ждём смены PlaceId
+            local t0 = tick()
+            local changed = false
+            while tick() - t0 < timeout do
+                task.wait(0.3)
+                if game.PlaceId == ANIMAL_SIM_PLACE_ID then
+                    print(("[Farm] [SmallServer] Телепорт удался за %.1fс"):format(tick() - t0))
+                    changed = true
+                    break
+                end
+                if not state.rejoining then
+                    -- rejoining сброшен снаружи — нет смысла продолжать ждать
+                    break
+                end
+            end
+            if changed then
+                return true
+            end
+            print(("[Farm] [SmallServer] Таймаут %.1fс — PlaceId не сменился, пробую следующий сервер")
+                :format(timeout))
+            state.rejoining = false
+        end
+    end
+    warn(("[Farm] [SmallServer] Все %d попыток исчерпаны"):format(maxAttempts))
+    return false
 end
 
 -- === RESET → TELEPORT в Animal Simulator ===
@@ -823,10 +913,7 @@ local function fullRestartCycle(reason)
     log("[Restart] Телепорт в Animal Simulator")
     local okSmall = false
     if CONFIG.SMALL_SERVER.ENABLED then
-        okSmall = teleportToSmallServer()
-        if okSmall then
-            waitForPlaceChange(CONFIG.TELEPORT.METHOD_TIMEOUT)
-        end
+        okSmall = teleportToSmallServerWithRetry(CONFIG.SMALL_SERVER.TP_WATCHDOG)
     end
 
     if not okSmall then
@@ -1062,8 +1149,6 @@ local function brazierMonitor()
 end
 
 -- === МОНИТОР ИГРОКОВ В ДАНЖЕ ===
--- Логика: если >MAX_PLAYERS — пауза (фарм остановлен), ждём выхода.
--- Как только снова <=MAX_PLAYERS — ресет + Animal Sim + автозапуск.
 local PC = CONFIG.PLAYER_COUNT
 
 local function playerCountMonitor()
@@ -1073,28 +1158,24 @@ local function playerCountMonitor()
         local count = #Players:GetPlayers()
 
         if count > PC.MAX_PLAYERS then
-            -- Много игроков — ставим на паузу, если ещё не на паузе
             if not state.paused and not state.rejoining then
                 state.paused = true
                 waitingSince = tick()
-                setTarget(nil)  -- сбрасываем цель, чтобы всё точно встало
+                setTarget(nil)
                 print(("[Farm] В данже %d игроков > %d — ФАРМ НА ПАУЗЕ, ждём выхода")
                     :format(count, PC.MAX_PLAYERS))
             end
-            -- Ждём выхода (проверяем в PAUSE_POLL_DELAY)
             task.wait(PC.PAUSE_POLL_DELAY)
         else
-            -- Игроков <= MAX_PLAYERS
             if state.paused then
                 local waited = tick() - waitingSince
                 print(("[Farm] Игроков стало %d — выходим из паузы, ресет (ждали %.1fс)")
                     :format(count, waited))
                 state.paused = false
-                -- Если ждали слишком долго — не ресетим (могли просто зависнуть)
                 if waited <= PC.PAUSE_TIMEOUT then
                     fullRestartCycle("Игроки вышли")
                 else
-                    warn("[Farm] Ждали >" .. PC.PAUSE_TIMEOUT .. "с — просто продолжаем фарм без ресета")
+                    warn("[Farm] Ждали >" .. PC.PAUSE_TIMEOUT .. "с — продолжаем фарм без ресета")
                 end
             end
             task.wait(PC.CHECK_DELAY)
@@ -1118,7 +1199,8 @@ local function smallServerMonitor()
                 if count > CONFIG.SMALL_SERVER.MAX_PLAYERS_ON_SERVER then
                     print(("[Farm] [SmallServer] На сервере %d игроков (лимит %d) — ищем маленький")
                         :format(count, CONFIG.SMALL_SERVER.MAX_PLAYERS_ON_SERVER))
-                    if not teleportToSmallServer() then
+                    local ok = teleportToSmallServerWithRetry(CONFIG.SMALL_SERVER.TP_WATCHDOG)
+                    if not ok then
                         print("[Farm] [SmallServer] Не нашли — повтор через "
                             .. CONFIG.SMALL_SERVER.REJOIN_DELAY .. "с")
                         task.wait(CONFIG.SMALL_SERVER.REJOIN_DELAY)
@@ -1142,7 +1224,7 @@ local function runAnimalSimMode()
             if count > CONFIG.SMALL_SERVER.MAX_PLAYERS_ON_SERVER then
                 print(("[Farm] [SmallServer] В Animal Sim %d игроков > %d — ищем маленький")
                     :format(count, CONFIG.SMALL_SERVER.MAX_PLAYERS_ON_SERVER))
-                local okSmall = teleportToSmallServer()
+                local okSmall = teleportToSmallServerWithRetry(CONFIG.SMALL_SERVER.TP_WATCHDOG)
                 if okSmall then
                     return
                 end
@@ -1217,8 +1299,9 @@ getgenv().AutoFarm = {
     getSlotText = getSlotText,
     findBestHumanoid = findBestHumanoid,
     isValidTarget = isValidTarget,
-    findSmallServer = findSmallServer,
+    findSmallServers = findSmallServers,
     teleportToSmallServer = teleportToSmallServer,
+    teleportToSmallServerWithRetry = teleportToSmallServerWithRetry,
     state = state,
     CONFIG = CONFIG,
     isAnimalSim = IS_ANIMAL_SIM,
